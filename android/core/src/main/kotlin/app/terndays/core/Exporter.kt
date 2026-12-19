@@ -29,6 +29,7 @@ object Exporter {
 
     /** 「手动」只标在确实来自更正的那一份上,不贴到自动判定的另一半天 */
     private fun attributionText(attr: DayAttribution): String = when {
+        attr.shares.isEmpty() && attr.awaiting.isNotEmpty() -> "待确认"
         attr.shares.isEmpty() && attr.provisional -> "今天进行中（待记录）"
         attr.shares.isEmpty() -> "无记录"
         else -> attr.shares.joinToString(" / ") {
@@ -113,6 +114,10 @@ object Exporter {
         }
         for (r in daily) {
             val notes = ArrayList<String>()
+            if (Slot.MORNING in r.attribution.awaiting) notes.add("上半天待确认")
+            if (Slot.EVENING in r.attribution.awaiting) notes.add("下半天待确认")
+            if (r.morning?.recoveredFrom != null) notes.add("早点补打")
+            if (r.evening?.recoveredFrom != null) notes.add("晚点补打")
             if (r.attribution.manual) notes.add("手动更正/补记")
             inProgressNote(r.attribution)?.let { notes.add(it) }
             if (r.morning?.delayed == true) notes.add("早点延迟")

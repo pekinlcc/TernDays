@@ -155,6 +155,7 @@ class TernDaysWidgetProvider : AppWidgetProvider() {
                 today.year, today, db.punchesForYear(today.year), db.overridesForYear(today.year),
                 nowHour = java.time.LocalTime.now().hour,
                 earliestRecordDate = db.earliestRecordDate(),
+                reviews = db.reviews(),
             )
             return WidgetSummary.build(stats)
         }

@@ -26,7 +26,9 @@ import app.terndays.android.db.PunchDb
 import app.terndays.core.DayCounting
 import app.terndays.core.DayOverride
 import app.terndays.core.Punch
+import app.terndays.core.PendingPunch
 import app.terndays.core.YearStats
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -37,12 +39,14 @@ data class YearData(
     val punches: List<Punch>,
     val overrides: List<DayOverride>,
     val years: List<Int>,
+    val reviews: List<PendingPunch>,
 )
 
 suspend fun loadYearData(context: Context, year: Int): YearData = withContext(Dispatchers.IO) {
     val db = PunchDb.get(context)
     val punches = db.punchesForYear(year)
     val overrides = db.overridesForYear(year)
+    val reviews = db.reviews()
     // nowHour:今天还没打完的半天不算漏记,单点先按 0.5 天计
     // (导出走的是同一份统计,所以导出里的今天也是 0.5,并在备注里标「今天进行中」)
     // earliestRecordDate:跨年后 1 月初的漏记要靠全库最早记录才认得出来
@@ -50,8 +54,23 @@ suspend fun loadYearData(context: Context, year: Int): YearData = withContext(Di
         year, LocalDate.now(), punches, overrides,
         nowHour = LocalTime.now().hour,
         earliestRecordDate = db.earliestRecordDate(),
+        reviews = reviews,
     )
-    YearData(stats, punches, overrides, db.yearsWithData(LocalDate.now().year))
+    YearData(stats, punches, overrides, db.yearsWithData(LocalDate.now().year), reviews)
+}
+
+/**
+ * 读库,把异常收成 Result——但**不吞协程取消**。
+ * produceState 的 key(DataBus 版本、重试…)一变,上一轮读取就被取消。此前直接用 runCatching 包挂起调用,
+ * 被取消的那一轮会把 CancellationException 当成「读取失败」写进同一个 state:打开应用时补打落库会连着
+ * bump 几次,首页就闪「读取失败」;旧的一轮若比新的一轮晚收尾,还会一直停在失败卡片上直到点重试。
+ */
+suspend fun <T> loadCatching(block: suspend () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Throwable) {
+    Result.failure(e)
 }
 
 /**
@@ -67,7 +86,7 @@ fun rememberYearData(year: Int, vararg keys: Any?): YearDataState {
     var attempt by remember { mutableIntStateOf(0) }
     val dataVersion = DataBus.version.intValue
     val result by produceState<Result<YearData>?>(null, year, dataVersion, attempt, *keys) {
-        value = runCatching { loadYearData(context, year) }
+        value = loadCatching { loadYearData(context, year) }
     }
     return YearDataState(
         data = result?.getOrNull(),
@@ -97,13 +116,15 @@ suspend fun loadRangeData(context: Context, from: LocalDate, to: LocalDate): Yea
     val db = PunchDb.get(context)
     val punches = db.allPunches().filter { !it.localDate.isBefore(from) && !it.localDate.isAfter(to) }
     val overrides = db.allOverrides().filter { !it.localDate.isBefore(from) && !it.localDate.isAfter(to) }
+    val reviews = db.reviews()
     val today = LocalDate.now()
     val stats = DayCounting.computeRangeStats(
         from, minOf(to, today), today, punches, overrides,
         nowHour = LocalTime.now().hour,
         earliestRecordDate = db.earliestRecordDate(),
+        reviews = reviews,
     )
-    YearData(stats, punches, overrides, db.yearsWithData(today.year))
+    YearData(stats, punches, overrides, db.yearsWithData(today.year), reviews)
 }
 
 /** range 为 null 时不读库(调用方此时用的是按年的数据)。 */
@@ -115,7 +136,7 @@ fun rememberRangeData(range: Pair<LocalDate, LocalDate>?): YearDataState {
     val result by produceState<Result<YearData>?>(null, range, dataVersion, attempt) {
         value = null
         val r = range ?: return@produceState
-        value = runCatching { loadRangeData(context, r.first, r.second) }
+        value = loadCatching { loadRangeData(context, r.first, r.second) }
     }
     return YearDataState(result?.getOrNull(), result?.isFailure == true, retry = { attempt++ })
 }

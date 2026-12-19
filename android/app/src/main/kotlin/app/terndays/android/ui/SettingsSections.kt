@@ -263,7 +263,7 @@ internal fun DataCard() {
                 withContext(Dispatchers.IO) {
                     val db = PunchDb.get(app)
                     val json = MigrationCodec.toJson(
-                        Cities.DATASET_VERSION, System.currentTimeMillis(), db.allPunches(), db.allOverrides(),
+                        Cities.DATASET_VERSION, System.currentTimeMillis(), db.allPunches(), db.allOverrides(), db.reviews(),
                     )
                     val bytes = Backup.seal(pass, json.toByteArray(Charsets.UTF_8))
                     app.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
@@ -344,7 +344,7 @@ internal fun DataCard() {
                     val (result, remapped) = withContext(Dispatchers.IO) {
                         val payload = MigrationCodec.parse(String(Backup.open(pass, bytes), Charsets.UTF_8))
                         val db = PunchDb.get(app)
-                        val r = db.mergeImported(payload.punches, payload.overrides)
+                        val r = db.mergeImported(payload.punches, payload.overrides, payload.reviews)
                         // 备份可能来自旧版本城市库:按时间重放重解析(幂等)
                         val remapped = if (r.punchesAdded > 0) db.replayResolveAll(Cities.get(app)) else 0
                         r to remapped
@@ -378,6 +378,7 @@ internal fun DataCard() {
                 scope.launch {
                     withContext(Dispatchers.IO) { PunchDb.get(app).clearAll() }
                     Prefs.clearRecordState(app)
+                    PunchScheduler.cancelRetry(app)
                     TernDaysWidgetProvider.updateAll(app)
                     DataBus.bump()
                     UndoCenter.show("已清除本机全部数据")
@@ -409,6 +410,7 @@ internal fun DataCard() {
 /** 导入 / 恢复结果的说明(迁移与备份共用口径) */
 internal fun mergeSummary(r: PunchDb.MergeResult, remapped: Int, source: String): String = buildString {
     append("新增 ${r.punchesAdded} 条打卡、${r.overridesAdded} 条手动记录")
+    if (r.reviewsAdded > 0) append("、${r.reviewsAdded} 个待确认时段")
     val skipped = r.punchesSkipped + r.overridesSkipped
     if (skipped > 0) append("；本机已有的 $skipped 条保持不变")
     val conflicts = r.punchesConflicting + r.overridesConflicting

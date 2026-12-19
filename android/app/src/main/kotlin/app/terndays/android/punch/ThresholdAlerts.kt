@@ -28,11 +28,12 @@ object ThresholdAlerts {
         val today = LocalDate.now()
         val punches = db.allPunches()
         val overrides = db.allOverrides()
+        val reviews = db.reviews()
         val earliest = db.earliestRecordDate()
         val hour = LocalTime.now().hour
         return list.map { t ->
             val (from, to) = Thresholds.range(t.window, today)
-            val stats = DayCounting.computeRangeStats(from, to, today, punches, overrides, hour, earliest)
+            val stats = DayCounting.computeRangeStats(from, to, today, punches, overrides, hour, earliest, reviews)
             val used = stats.cities.filter { Regions.codeOf(it.cityKey) == t.regionCode }.sumOf { it.days }
             Thresholds.status(t, used)
         }

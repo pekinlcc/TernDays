@@ -26,9 +26,13 @@ object MigrationCodec {
         val exportedAtMs: Long,
         val punches: List<Punch>,
         val overrides: List<DayOverride>,
+        val reviews: List<PendingPunch> = emptyList(),
     )
 
-    fun toJson(datasetVersion: Int, exportedAtMs: Long, punches: List<Punch>, overrides: List<DayOverride>): String {
+    fun toJson(
+        datasetVersion: Int, exportedAtMs: Long, punches: List<Punch>, overrides: List<DayOverride>,
+        reviews: List<PendingPunch> = emptyList(),
+    ): String {
         val root = JSONObject()
         root.put("app", APP)
         val needsV2 = overrides.any { it.scope != OverrideScope.FULL }
@@ -50,6 +54,7 @@ object MigrationCodec {
             o.put("delayed", p.delayed)
             o.put("fromCache", p.fromCache)
             if (p.viaContext) o.put("viaContext", true)
+            p.recoveredFrom?.let { o.put("recoveredFrom", it.name) }
             pArr.put(o)
         }
         root.put("punches", pArr)
@@ -63,6 +68,16 @@ object MigrationCodec {
             oArr.put(o)
         }
         root.put("overrides", oArr)
+        // 可选扩展，旧客户端仍可读取所有正式记录。换机后不继承旧手机的后台重试。
+        if (reviews.isNotEmpty()) root.put("reviews", JSONArray().apply {
+            for (r in reviews) put(JSONObject().apply {
+                put("date", r.date.toString())
+                put("slot", r.slot.name)
+                put("reason", r.reason.name)
+                put("cityKey", r.cityKey)
+                put("cityName", r.cityName)
+            })
+        })
         return root.toString()
     }
 
@@ -96,6 +111,7 @@ object MigrationCodec {
                         delayed = o.optBoolean("delayed", false),
                         fromCache = o.optBoolean("fromCache", false),
                         viaContext = o.optBoolean("viaContext", false),
+                        recoveredFrom = TravelRules.Reason.entries.find { it.name == o.optString("recoveredFrom") },
                     ),
                 )
             } catch (e: Exception) {
@@ -119,7 +135,20 @@ object MigrationCodec {
                 throw IllegalArgumentException("第 ${i + 1} 条手动记录损坏", e)
             }
         }
-        return Payload(format, root.optInt("datasetVersion", 0), root.optLong("exportedAtMs", 0L), punches, overrides)
+        val reviews = buildList {
+            val arr = root.optJSONArray("reviews") ?: return@buildList
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val slot = Slot.valueOf(o.getString("slot"))
+                require(slot != Slot.EXTRA)
+                add(PendingPunch(
+                    LocalDate.parse(o.getString("date")), slot, TravelRules.Reason.valueOf(o.getString("reason")),
+                    attempts = 0, lastAttemptMs = 0,
+                    cityKey = o.optString("cityKey").ifBlank { null }, cityName = o.optString("cityName").ifBlank { null },
+                ))
+            }
+        }
+        return Payload(format, root.optInt("datasetVersion", 0), root.optLong("exportedAtMs", 0L), punches, overrides, reviews)
     }
 }
 
