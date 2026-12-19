@@ -26,6 +26,7 @@ import app.terndays.android.db.PunchDb
 import app.terndays.core.DayCounting
 import app.terndays.core.DayOverride
 import app.terndays.core.Punch
+import app.terndays.core.PendingPunch
 import app.terndays.core.YearStats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,12 +39,14 @@ data class YearData(
     val punches: List<Punch>,
     val overrides: List<DayOverride>,
     val years: List<Int>,
+    val reviews: List<PendingPunch>,
 )
 
 suspend fun loadYearData(context: Context, year: Int): YearData = withContext(Dispatchers.IO) {
     val db = PunchDb.get(context)
     val punches = db.punchesForYear(year)
     val overrides = db.overridesForYear(year)
+    val reviews = db.reviews()
     // nowHour:今天还没打完的半天不算漏记,单点先按 0.5 天计
     // (导出走的是同一份统计,所以导出里的今天也是 0.5,并在备注里标「今天进行中」)
     // earliestRecordDate:跨年后 1 月初的漏记要靠全库最早记录才认得出来
@@ -51,8 +54,9 @@ suspend fun loadYearData(context: Context, year: Int): YearData = withContext(Di
         year, LocalDate.now(), punches, overrides,
         nowHour = LocalTime.now().hour,
         earliestRecordDate = db.earliestRecordDate(),
+        reviews = reviews,
     )
-    YearData(stats, punches, overrides, db.yearsWithData(LocalDate.now().year))
+    YearData(stats, punches, overrides, db.yearsWithData(LocalDate.now().year), reviews)
 }
 
 /**
@@ -112,13 +116,15 @@ suspend fun loadRangeData(context: Context, from: LocalDate, to: LocalDate): Yea
     val db = PunchDb.get(context)
     val punches = db.allPunches().filter { !it.localDate.isBefore(from) && !it.localDate.isAfter(to) }
     val overrides = db.allOverrides().filter { !it.localDate.isBefore(from) && !it.localDate.isAfter(to) }
+    val reviews = db.reviews()
     val today = LocalDate.now()
     val stats = DayCounting.computeRangeStats(
         from, minOf(to, today), today, punches, overrides,
         nowHour = LocalTime.now().hour,
         earliestRecordDate = db.earliestRecordDate(),
+        reviews = reviews,
     )
-    YearData(stats, punches, overrides, db.yearsWithData(today.year))
+    YearData(stats, punches, overrides, db.yearsWithData(today.year), reviews)
 }
 
 /** range 为 null 时不读库(调用方此时用的是按年的数据)。 */

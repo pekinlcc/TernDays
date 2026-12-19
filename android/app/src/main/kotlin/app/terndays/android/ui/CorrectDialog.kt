@@ -77,7 +77,7 @@ fun CityCorrectDialog(
                     Text("已手动更正：$manualNow", fontSize = 12.sp, color = Td.WarmDeep, lineHeight = 18.sp)
                 }
                 val hint = when {
-                    currentCityName.isNullOrBlank() -> "这一天还没有记录，选择城市后按全天补记。"
+                    currentCityName.isNullOrBlank() && scope == OverrideScope.FULL -> "选择城市后，这一天按全天补记。"
                     scope == OverrideScope.FULL -> "当前判定：$currentCityName。选正确的城市后，这一天将按所选城市记全天。"
                     scope == OverrideScope.MORNING -> "只改上半天（早上那次）：下半天仍按打卡判定，跨城日可保留各半天。"
                     else -> "只改下半天（傍晚那次）：上半天仍按打卡判定，跨城日可保留各半天。"

@@ -159,6 +159,7 @@ object DayCounting {
         overrides: List<DayOverride>,
         nowHour: Int? = null,
         earliestRecordDate: LocalDate? = null,
+        reviews: List<PendingPunch> = emptyList(),
     ): YearStats {
         val first = LocalDate.of(year, 1, 1)
         val yearEnd = LocalDate.of(year, 12, 31)
@@ -166,7 +167,7 @@ object DayCounting {
         if (last.isBefore(first)) {
             return YearStats(year, first, first, 0.0, emptyList(), emptyList(), emptyMap(), wholeYear = true)
         }
-        return computeRangeStats(first, last, today, punches, overrides, nowHour, earliestRecordDate)
+        return computeRangeStats(first, last, today, punches, overrides, nowHour, earliestRecordDate, reviews)
             .copy(year = year, wholeYear = true)
     }
 
@@ -182,6 +183,7 @@ object DayCounting {
         overrides: List<DayOverride>,
         nowHour: Int? = null,
         earliestRecordDate: LocalDate? = null,
+        reviews: List<PendingPunch> = emptyList(),
     ): YearStats {
         require(!to.isBefore(from)) { "区间结束不能早于开始" }
         val first = from
@@ -196,6 +198,10 @@ object DayCounting {
             if (cur == null || p.epochMs < cur.epochMs) bySlot[k] = p
         }
         val overridesByDate = overrides.filter { inRange(it.localDate) }.groupBy { it.localDate }
+        val awaiting = reviews.filter { r ->
+            inRange(r.date) && (r.date to r.slot) !in bySlot &&
+                overridesByDate[r.date].orEmpty().none { it.scope == OverrideScope.FULL || it.scope == r.scope }
+        }.groupBy({ it.date }, { it.slot })
 
         // 「无记录」从全库最早一条记录之日起算(跨年份):安装/开始使用之前的日子不是「漏记」,
         // 不再让新装用户首页一上来就显示「另有 240+ 天无记录」
@@ -203,6 +209,7 @@ object DayCounting {
             earliestRecordDate ?: LocalDate.MAX,
             bySlot.keys.minOfOrNull { it.first } ?: LocalDate.MAX,
             overridesByDate.keys.minOrNull() ?: LocalDate.MAX,
+            awaiting.keys.minOrNull() ?: LocalDate.MAX,
         )
 
         val days = LinkedHashMap<LocalDate, DayAttribution>()
@@ -211,18 +218,27 @@ object DayCounting {
         var d = first
         while (!d.isAfter(last)) {
             val pending = if (d == today && nowHour != null) PunchRules.pendingSlots(nowHour) else emptySet()
-            val attr = attributeDay(
+            val unresolved = awaiting[d].orEmpty().toSet()
+            val extra = bySlot[d to Slot.EXTRA]?.takeUnless {
+                val half = if (PunchRules.isMorningHalf(localTime(it))) Slot.MORNING else Slot.EVENING
+                half in unresolved
+            }
+            val counted = attributeDay(
                 d,
                 bySlot[d to Slot.MORNING],
                 bySlot[d to Slot.EVENING],
-                bySlot[d to Slot.EXTRA],
+                extra,
                 overridesByDate[d] ?: emptyList(),
-                pending,
+                pending + unresolved,
+            )
+            // 跨夜未确认时保留另半天 0.5，不把出发地扩成全天。手动指定或补打后自动恢复。
+            val attr = if (unresolved.isEmpty()) counted else counted.copy(
+                awaiting = unresolved, provisional = false,
             )
             days[d] = attr
             if (attr.shares.isEmpty()) {
                 // 今天还没过完就不算「漏记」——还有机会自动打上
-                if (!d.isBefore(firstRecordDate) && pending.isEmpty()) unrecorded.add(d)
+                if (!d.isBefore(firstRecordDate) && pending.isEmpty() && unresolved.isEmpty()) unrecorded.add(d)
             } else {
                 recorded += attr.shares.sumOf { it.weight }
             }

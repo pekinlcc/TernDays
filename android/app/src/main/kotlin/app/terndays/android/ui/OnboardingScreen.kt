@@ -145,7 +145,7 @@ fun OnboardingScreen(onDone: () -> Unit) {
                 HorizontalDivider(color = Td.Divider, thickness = 1.dp)
                 Bullet(
                     R.drawable.ic_sun, "几乎不耗电",
-                    "每天仅定位两次，没有后台常驻服务",
+                    "早晚定时定位，位置不可靠时有限次补打，不持续追踪",
                     done = null,
                 )
             }

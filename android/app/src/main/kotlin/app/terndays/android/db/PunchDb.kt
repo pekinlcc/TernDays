@@ -12,12 +12,14 @@ import app.terndays.core.HistoryReplay
 import app.terndays.core.MergeRules
 import app.terndays.core.OverrideScope
 import app.terndays.core.Punch
+import app.terndays.core.PendingPunch
 import app.terndays.core.Slot
+import app.terndays.core.TravelRules
 import java.time.LocalDate
 
 /** 本地 SQLite 存储：打卡记录 + 手动补记。同一 (日期, 时段) 只保留最早插入的一条。 */
 class PunchDb private constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "terndays.db", null, 3) {
+    SQLiteOpenHelper(context.applicationContext, "terndays.db", null, 4) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -35,6 +37,7 @@ class PunchDb private constructor(context: Context) :
                 delayed INTEGER NOT NULL DEFAULT 0,
                 from_cache INTEGER NOT NULL DEFAULT 0,
                 via_context INTEGER NOT NULL DEFAULT 0,
+                recovered_from TEXT,
                 UNIQUE(local_date, slot) ON CONFLICT IGNORE
             )""",
         )
@@ -45,6 +48,17 @@ class PunchDb private constructor(context: Context) :
                 city_key TEXT NOT NULL,
                 city_name TEXT NOT NULL,
                 PRIMARY KEY(local_date, scope)
+            )""",
+        )
+        createReviews(db)
+    }
+
+    private fun createReviews(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE punch_review(
+                local_date TEXT NOT NULL, slot TEXT NOT NULL, reason TEXT NOT NULL,
+                attempts INTEGER NOT NULL, last_attempt_ms INTEGER NOT NULL,
+                city_key TEXT, city_name TEXT, PRIMARY KEY(local_date, slot)
             )""",
         )
     }
@@ -71,10 +85,14 @@ class PunchDb private constructor(context: Context) :
             )
             db.execSQL("DROP TABLE day_override_v2")
         }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE punch ADD COLUMN recovered_from TEXT")
+            createReviews(db)
+        }
     }
 
     private val punchColumns =
-        "local_date, slot, epoch_ms, zone_id, lat, lng, accuracy, city_key, city_name, delayed, from_cache, via_context"
+        "local_date, slot, epoch_ms, zone_id, lat, lng, accuracy, city_key, city_name, delayed, from_cache, via_context, recovered_from"
 
     private fun Cursor.readPunch() = Punch(
         localDate = LocalDate.parse(getString(0)),
@@ -89,6 +107,7 @@ class PunchDb private constructor(context: Context) :
         delayed = getInt(9) == 1,
         fromCache = getInt(10) == 1,
         viaContext = getInt(11) == 1,
+        recoveredFrom = getString(12)?.let(TravelRules.Reason::valueOf),
     )
 
     private fun queryPunches(where: String, args: Array<String>?): List<Punch> =
@@ -113,21 +132,77 @@ class PunchDb private constructor(context: Context) :
             put("delayed", if (p.delayed) 1 else 0)
             put("from_cache", if (p.fromCache) 1 else 0)
             put("via_context", if (p.viaContext) 1 else 0)
+            put("recovered_from", p.recoveredFrom?.name)
         }
-        return writableDatabase.insertWithOnConflict("punch", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        val db = writableDatabase
+        val inserted = db.insertWithOnConflict("punch", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        if (inserted) db.delete("punch_review", "local_date=? AND slot=?", arrayOf(p.localDate.toString(), p.slot.name))
+        return inserted
+    }
+
+    /** 已确认的时段不会被后台重试占用。更正只遮住待确认项，撤销时可以还原。 */
+    fun isSettled(date: LocalDate, slot: Slot): Boolean =
+        hasPunch(date, slot) || overrideScopesFor(date).any {
+            it == OverrideScope.FULL || it.name == slot.name
+        }
+
+    fun reviews(): List<PendingPunch> = readableDatabase.rawQuery(
+        """SELECT local_date, slot, reason, attempts, last_attempt_ms, city_key, city_name FROM punch_review r
+           WHERE NOT EXISTS (SELECT 1 FROM day_override o WHERE o.local_date=r.local_date
+                             AND (o.scope='FULL' OR o.scope=r.slot))
+           ORDER BY local_date DESC, slot""", null,
+    ).use { c ->
+        buildList {
+            while (c.moveToNext()) add(PendingPunch(
+                LocalDate.parse(c.getString(0)), Slot.valueOf(c.getString(1)), TravelRules.Reason.valueOf(c.getString(2)),
+                c.getInt(3), c.getLong(4), c.getString(5), c.getString(6),
+            ))
+        }
+    }
+
+    private fun saveReview(r: PendingPunch, replace: Boolean): Boolean {
+        val values = ContentValues().apply {
+            put("local_date", r.date.toString())
+            put("slot", r.slot.name)
+            put("reason", r.reason.name)
+            put("attempts", r.attempts)
+            put("last_attempt_ms", r.lastAttemptMs)
+            put("city_key", r.cityKey)
+            put("city_name", r.cityName)
+        }
+        return writableDatabase.insertWithOnConflict("punch_review", null, values,
+            if (replace) SQLiteDatabase.CONFLICT_REPLACE else SQLiteDatabase.CONFLICT_IGNORE) != -1L
+    }
+
+    /** 与手动更正、导入串行，在同一事务内重新确认时段仍为空。 */
+    fun saveAttempt(punch: Punch?, review: PendingPunch?): Boolean {
+        require((punch == null) != (review == null))
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (isSettled(punch?.localDate ?: review!!.date, punch?.slot ?: review!!.slot)) return false
+            if (punch != null) {
+                if (!insertPunch(punch)) return false
+            } else saveReview(review!!, replace = true)
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /** 全库最早一条记录(打卡或手动更正)的日期:跨年后 1 月初的漏记要靠它才认得出来。 */
     fun earliestRecordDate(): LocalDate? =
         readableDatabase.rawQuery(
-            "SELECT MIN(d) FROM (SELECT MIN(local_date) AS d FROM punch UNION ALL SELECT MIN(local_date) FROM day_override)",
+            "SELECT MIN(d) FROM (SELECT MIN(local_date) AS d FROM punch UNION ALL SELECT MIN(local_date) FROM day_override " +
+                "UNION ALL SELECT MIN(local_date) FROM punch_review)",
             null,
         ).use { c ->
             if (c.moveToNext() && !c.isNull(0)) runCatching { LocalDate.parse(c.getString(0)) }.getOrNull() else null
         }
 
     fun hasAnyPunch(): Boolean =
-        readableDatabase.rawQuery("SELECT 1 FROM punch LIMIT 1", null).use { it.moveToFirst() }
+        readableDatabase.rawQuery("SELECT 1 FROM punch UNION ALL SELECT 1 FROM punch_review LIMIT 1", null).use { it.moveToFirst() }
 
     fun hasPunch(date: LocalDate, slot: Slot): Boolean =
         readableDatabase.rawQuery(
@@ -173,7 +248,7 @@ class PunchDb private constructor(context: Context) :
 
     fun recordCount(): Int =
         readableDatabase.rawQuery(
-            "SELECT (SELECT COUNT(*) FROM punch) + (SELECT COUNT(*) FROM day_override)", null,
+            "SELECT (SELECT COUNT(*) FROM punch) + (SELECT COUNT(*) FROM day_override) + (SELECT COUNT(*) FROM punch_review)", null,
         ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
     /** 清除本机全部打卡与手动记录(设置 → 数据 → 清除,两次确认之后)。 */
@@ -183,6 +258,7 @@ class PunchDb private constructor(context: Context) :
         try {
             db.delete("punch", null, null)
             db.delete("day_override", null, null)
+            db.delete("punch_review", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -293,14 +369,17 @@ class PunchDb private constructor(context: Context) :
         val overridesSkipped: Int,
         val punchesConflicting: Int = 0,
         val overridesConflicting: Int = 0,
-    )
+        val reviewsAdded: Int = 0,
+    ) {
+        val totalAdded get() = punchesAdded + overridesAdded + reviewsAdded
+    }
 
     /**
      * 迁移导入合并:打卡按 (日期, 时段)、手动记录按 (日期, 范围) 去重,本机已有的一律保留;
      * 合并判定见 :core MergeRules(双端同一套,且不破坏整天/半天互斥)。
      * 单事务执行,失败整体回滚。
      */
-    fun mergeImported(punches: List<Punch>, overrides: List<DayOverride>): MergeResult {
+    fun mergeImported(punches: List<Punch>, overrides: List<DayOverride>, reviews: List<PendingPunch> = emptyList()): MergeResult {
         val db = writableDatabase
         var pAdd = 0
         var pSkip = 0
@@ -308,6 +387,7 @@ class PunchDb private constructor(context: Context) :
         var oSkip = 0
         var pConflict = 0
         var oConflict = 0
+        var reviewsAdded = 0
         db.beginTransaction()
         try {
             for (p in punches) {
@@ -342,11 +422,14 @@ class PunchDb private constructor(context: Context) :
                     if (local != null && MergeRules.isConflict(local, o)) oConflict++
                 }
             }
+            for (review in reviews) {
+                if (!isSettled(review.date, review.slot) && saveReview(review, replace = false)) reviewsAdded++
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        return MergeResult(pAdd, pSkip, oAdd, oSkip, pConflict, oConflict)
+        return MergeResult(pAdd, pSkip, oAdd, oSkip, pConflict, oConflict, reviewsAdded)
     }
 
     fun overridesForYear(year: Int): List<DayOverride> =
@@ -463,7 +546,11 @@ class PunchDb private constructor(context: Context) :
         readableDatabase.rawQuery("SELECT DISTINCT substr(local_date,1,4) FROM day_override", null).use { c ->
             while (c.moveToNext()) c.getString(0).toIntOrNull()?.let(years::add)
         }
-        return years.reversed().toList()
+        readableDatabase.rawQuery("SELECT DISTINCT substr(local_date,1,4) FROM punch_review", null).use { c ->
+            while (c.moveToNext()) c.getString(0).toIntOrNull()?.let(years::add)
+        }
+        // TreeSet.reversed 在旧 Android 上没有实现。
+        return years.descendingSet().toList()
     }
 
     companion object {

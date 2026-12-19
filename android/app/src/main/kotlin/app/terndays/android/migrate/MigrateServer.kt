@@ -42,6 +42,7 @@ class MigrateServer(
                     System.currentTimeMillis(),
                     db.allPunches(),
                     db.allOverrides(),
+                    db.reviews(),
                 )
                 val key = MigrationCrypto.newKey()
                 val blob = MigrationCrypto.seal(key, json.toByteArray(Charsets.UTF_8))

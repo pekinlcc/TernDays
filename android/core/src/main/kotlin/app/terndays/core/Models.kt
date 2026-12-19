@@ -20,6 +20,8 @@ data class Punch(
     val fromCache: Boolean = false,
     /** true = 该点城市由行程连续性/误差圈改判(非几何最近);此类点不作连续性锚点 */
     val viaContext: Boolean = false,
+    /** 在待确认时段内重新定位成功的原因。旧记录和首次成功的记录为 null。 */
+    val recoveredFrom: TravelRules.Reason? = null,
 )
 
 /** 手动更正的作用范围:整天,或只改上/下半天样本。 */
@@ -57,6 +59,7 @@ data class DayAttribution(
     val shares: List<CityShare>,
     val manual: Boolean = false,
     val provisional: Boolean = false,
+    val awaiting: Set<Slot> = emptySet(),
 )
 
 /**

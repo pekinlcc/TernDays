@@ -70,18 +70,18 @@ object MigrateClient {
 
                 onStatus("正在合并导入…")
                 val db = PunchDb.get(context)
-                val result = db.mergeImported(payload.punches, payload.overrides)
+                val result = db.mergeImported(payload.punches, payload.overrides, payload.reviews)
 
                 // 回执,让旧手机显示「已完成」
                 runCatching {
                     out.write(MigrationLink.MAGIC_DONE)
-                    out.writeInt(result.punchesAdded + result.overridesAdded)
+                    out.writeInt(result.totalAdded)
                     out.flush()
                 }
                 runCatching { sock.close() }
 
                 // 只补进了手动更正的那次导入同样会改变天数:界面与小组件都要刷新
-                if (result.punchesAdded + result.overridesAdded > 0) {
+                if (result.totalAdded > 0) {
                     TernDaysWidgetProvider.updateAll(context)
                     DataBus.bump()
                 }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -52,9 +53,12 @@ import app.terndays.core.DayCounting
 import app.terndays.core.DayOverride
 import app.terndays.core.Punch
 import app.terndays.core.PunchRules
+import app.terndays.core.PendingPunch
+import app.terndays.core.TravelRules
 import app.terndays.core.Slot
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.LocalTime
 import android.content.Context
 import androidx.compose.runtime.produceState
@@ -97,7 +101,10 @@ fun HomeScreen(
     val load = rememberYearData(year, tick)
     val data = load.data
     // 旋转 / 切深浅色不丢正在进行的更正
-    var correctingToday by rememberSaveable { mutableStateOf(false) }
+    var correctingDate by rememberSaveable { mutableStateOf<LocalDate?>(null) }
+    var reviewing by rememberSaveable { mutableStateOf<Pair<LocalDate, Slot>?>(null) }
+    var showPastReviews by rememberSaveable { mutableStateOf(false) }
+    val past = data?.reviews.orEmpty().filter { it.date < LocalDate.now() }
     val dataVersion = DataBus.version.intValue
     val paused = remember(tick, dataVersion) { Prefs.punchPaused(context) }
     val attempt = remember(tick, dataVersion) { Prefs.lastAttempt(context) }
@@ -145,7 +152,10 @@ fun HomeScreen(
         val recentGaps = recent?.stats?.unrecordedDates
             ?.count { !it.isBefore(today.minusDays(3)) && it.isBefore(today) } ?: 0
         val stays = remember(d) { d?.let { Stays.fold(it.stats.days) } ?: emptyList() }
-        val currentStay = remember(recent) { recent?.let { Stays.current(Stays.fold(it.stats.days), today) } }
+        val currentStay = remember(recent, today) {
+            recent?.takeUnless { it.reviews.any { r -> r.date == today && r.inWindow(LocalDateTime.now()) } }
+                ?.let { Stays.current(Stays.fold(it.stats.days), today) }
+        }
         val regions = remember(d) { d?.let { Regions.summarize(it.stats) } ?: emptyList() }
         LazyColumn(
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -201,7 +211,26 @@ fun HomeScreen(
                 )
             }
             if (isCurrentYear) {
-                item { TodayCard(d, attempt, paused, onCorrect = { correctingToday = true }) }
+                item {
+                    TodayCard(d, attempt, paused, onCorrect = { correctingDate = today }) {
+                        reviewing = it.date to it.slot
+                    }
+                }
+                if (past.isNotEmpty()) {
+                    val r = past.first()
+                    item {
+                        NoticeCard(
+                            title = "${r.date} ${r.halfLabel()}待确认",
+                            text = "未用今天的位置补记之前的行程。" +
+                                if (past.size > 1) "还有 ${past.size - 1} 个时段待确认。" else "",
+                            critical = true,
+                            actions = buildList {
+                                add("确认城市" to { reviewing = r.date to r.slot })
+                                if (past.size > 1) add("查看全部" to { showPastReviews = true })
+                            },
+                        )
+                    }
+                }
             }
             if (regions.size >= 2 || (isCurrentYear && thresholdStatus.isNotEmpty())) {
                 item { RegionCard(regions, if (isCurrentYear) thresholdStatus else emptyList()) }
@@ -247,9 +276,53 @@ fun HomeScreen(
         )
     }
 
-    if (correctingToday) {
-        val current = data?.stats?.days?.get(today())
-        val todayPunches = data?.punches?.filter { it.localDate == today() } ?: emptyList()
+    if (showPastReviews && past.isNotEmpty()) {
+        Dialog(onDismissRequest = { showPastReviews = false }) {
+            TdCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(18.dp)) {
+                    Text("选择待确认时段", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Td.Ink)
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(past.size) { i ->
+                            val r = past[i]
+                            TdTextButton("${r.date}  ${r.halfLabel()}", modifier = Modifier.fillMaxWidth()) {
+                                showPastReviews = false
+                                reviewing = r.date to r.slot
+                            }
+                        }
+                    }
+                    TdTextButton("取消", modifier = Modifier.align(Alignment.End)) { showPastReviews = false }
+                }
+            }
+        }
+    }
+    val review = data?.reviews?.find { reviewing == (it.date to it.slot) }
+    if (review != null) {
+        Dialog(onDismissRequest = { reviewing = null }) {
+            TdCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("确认 ${review.date} ${review.halfLabel()}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Td.Ink)
+                    Text("请选择实际停留的城市。只改这个半天，另一半天不变。", fontSize = 13.sp, color = Td.Muted)
+                    val suggested = buildList {
+                        review.cityKey?.let { key -> review.cityName?.let { name -> add(key to name) } }
+                        addAll(data.stats.cities.map { it.cityKey to it.cityName })
+                    }.distinctBy { it.first }
+                    CityPicker(suggested, suggestionTitle = "候选城市和常去城市", maxHeight = 208.dp) { key, name ->
+                        reviewing = null
+                        Corrections.scope.launch {
+                            Corrections.apply(context, listOf(DayOverride(review.date, key, name, review.scope)),
+                                "${review.halfLabel()}已确认为 $name")
+                        }
+                    }
+                    TdTextButton("取消", modifier = Modifier.align(Alignment.End)) { reviewing = null }
+                }
+            }
+        }
+    }
+
+    val target = correctingDate
+    if (target != null) {
+        val current = data?.stats?.days?.get(target)
+        val todayPunches = data?.punches?.filter { it.localDate == target } ?: emptyList()
         // 只要有半天样本就允许半天更正:进行中的今天只打了早点时,整天更正会把还没到的
         // 晚点那半天一起吞掉;上午窗口已关、上午又没样本时,也允许只补那一半
         val (hasM, hasE) = DayCounting.halfSampleFlags(
@@ -258,23 +331,23 @@ fun HomeScreen(
             todayPunches.firstOrNull { it.slot == Slot.EXTRA },
         )
         CityCorrectDialog(
-            date = today(),
+            date = target,
             currentCityName = current?.shares?.joinToString(" + ") { it.cityName },
             recentCities = data?.stats?.cities?.map { it.cityKey to it.cityName } ?: emptyList(),
-            allowHalfScope = hasM || hasE || LocalTime.now().hour >= 12,
-            existing = data?.overrides?.filter { it.localDate == today() } ?: emptyList(),
+            allowHalfScope = hasM || hasE || LocalTime.now().hour >= 12 || !current?.awaiting.isNullOrEmpty(),
+            existing = data?.overrides?.filter { it.localDate == target } ?: emptyList(),
             hasPunches = todayPunches.isNotEmpty(),
-            onDismiss = { correctingToday = false },
+            onDismiss = { correctingDate = null },
             onPick = { key, name, scope0 ->
-                correctingToday = false
+                correctingDate = null
                 Corrections.scope.launch {
-                    Corrections.apply(context, listOf(DayOverride(today(), key, name, scope0)), "已改为 $name")
+                    Corrections.apply(context, listOf(DayOverride(target, key, name, scope0)), "已改为 $name")
                 }
             },
-            onRestoreAuto = if (data?.overrides?.any { it.localDate == today() } == true) {
+            onRestoreAuto = if (data?.overrides?.any { it.localDate == target } == true) {
                 {
-                    correctingToday = false
-                    Corrections.scope.launch { Corrections.restoreAuto(context, today()) }
+                    correctingDate = null
+                    Corrections.scope.launch { Corrections.restoreAuto(context, target) }
                 }
             } else {
                 null
@@ -283,7 +356,7 @@ fun HomeScreen(
     }
 }
 
-private fun today(): LocalDate = LocalDate.now()
+private fun PendingPunch.halfLabel() = if (slot == Slot.MORNING) "上半天" else "下半天"
 
 /**
  * 首页警示按优先级只挑第一个没满足的项:系统定位 → 定位权限 → 后台定位 → 通知 → 电池优化。
@@ -466,8 +539,13 @@ private fun BigStat(value: String, label: String) {
 }
 
 @Composable
-private fun TodayCard(data: YearData?, attempt: Prefs.Attempt?, paused: Boolean, onCorrect: () -> Unit) {
+private fun TodayCard(
+    data: YearData?, attempt: Prefs.Attempt?, paused: Boolean,
+    onCorrect: () -> Unit, onReview: (PendingPunch) -> Unit,
+) {
     val today = LocalDate.now()
+    val context = LocalContext.current
+    val reviews = data?.reviews.orEmpty().filter { it.date == today }
     val punches = data?.punches?.filter { it.localDate == today } ?: emptyList()
     val extra = punches.firstOrNull { it.slot == Slot.EXTRA }
     val (morning, evening) = DayCounting.halfSamples(
@@ -498,12 +576,31 @@ private fun TodayCard(data: YearData?, attempt: Prefs.Attempt?, paused: Boolean,
                 PunchCell(
                     R.drawable.ic_sun, Td.Sunrise, "早 · 07:00", morning,
                     Slot.MORNING in pending, Modifier.weight(1f),
+                    reviews.find { it.slot == Slot.MORNING },
                 )
                 Box(Modifier.width(1.dp).height(40.dp).background(Td.Border))
                 PunchCell(
                     R.drawable.ic_sunset, Td.Faint, "晚 · 17:00", evening,
                     Slot.EVENING in pending, Modifier.weight(1f).padding(start = 16.dp),
+                    reviews.find { it.slot == Slot.EVENING },
                 )
+            }
+            for (r in reviews) {
+                val active = r.inWindow(LocalDateTime.now()) && !paused
+                val detail = when {
+                    !active -> "这个时段尚未计入统计，请确认停留城市。"
+                    r.reason == TravelRules.Reason.FLIGHT -> "疑似在途中，落地后可重新定位。"
+                    r.reason == TravelRules.Reason.CACHE -> "仅有较早的位置，暂不计入统计。"
+                    else -> "没有可靠的位置，暂不计入统计。"
+                }
+                val actions = buildList<Pair<String, () -> Unit>> {
+                    if (active) add("重新定位" to {
+                        PunchService.start(context, r.slot, fromForeground = true, date = r.date.toString())
+                        UndoCenter.show("正在重新定位…")
+                    })
+                    add("确认城市" to { onReview(r) })
+                }
+                NoticeCard("${r.halfLabel()}待确认", detail, true, actions)
             }
             if (extra != null) {
                 Text(
@@ -519,14 +616,17 @@ private fun TodayCard(data: YearData?, attempt: Prefs.Attempt?, paused: Boolean,
                     fontSize = 11.sp, color = Td.Faint,
                 )
             }
-            AttemptLine(attempt, paused)
+            val retry = attempt?.takeIf { a ->
+                !paused && a.result == "review" && reviews.any { it.slot.name == a.slot && it.inWindow(LocalDateTime.now()) }
+            }?.retryAtMs?.takeIf { it > System.currentTimeMillis() }
+            AttemptLine(attempt?.takeUnless { it.result == "review" }, paused, retry)
         }
     }
 }
 
 /** 定位尝试保留原始结果，与上方手动更正后的有效城市区分。 */
 @Composable
-private fun AttemptLine(attempt: Prefs.Attempt?, paused: Boolean) {
+private fun AttemptLine(attempt: Prefs.Attempt?, paused: Boolean, retry: Long?) {
     val zone = ZoneId.systemDefault()
     fun hm(ms: Long) = Instant.ofEpochMilli(ms).atZone(zone).toLocalTime().let { "%02d:%02d".format(it.hour, it.minute) }
     // 不是今天的也要显示(昨天傍晚失败了,今早一看就该知道),日期写在时刻前面
@@ -553,6 +653,8 @@ private fun AttemptLine(attempt: Prefs.Attempt?, paused: Boolean) {
     }
     val next = if (paused) {
         "自动打卡已暂停"
+    } else if (retry != null) {
+        "预计 ${hm(retry)} 再试，恢复网络后可提前补打"
     } else {
         val n = PunchRules.nextPunchTime(ZonedDateTime.now())
         (if (n.toLocalDate() == LocalDate.now()) "下一次 " else "下一次 明天 ") + "%02d:%02d".format(n.hour, n.minute)
@@ -571,13 +673,17 @@ private fun PunchCell(
     sample: DayCounting.HalfSample?,
     stillPossible: Boolean,
     modifier: Modifier,
+    review: PendingPunch?,
 ) {
     Column(modifier) {
         Text(label, fontSize = 11.sp, color = Td.Faint, modifier = Modifier.padding(start = 30.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(iconRes), null, Modifier.size(20.dp), tint = iconTint)
             Spacer(Modifier.width(10.dp))
-            if (sample != null) {
+            if (review != null) {
+                val city = review.cityName ?: if (review.reason == TravelRules.Reason.FLIGHT) "疑似在途" else "待确认"
+                Text(city, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Td.WarmDeep)
+            } else if (sample != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(sample.cityName, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink)
                     Spacer(Modifier.width(5.dp))
@@ -590,10 +696,21 @@ private fun PunchCell(
                 )
             }
         }
-        if (sample != null) {
+        if (review != null) {
+            val labelText = when {
+                !review.inWindow(LocalDateTime.now()) -> "待手动确认"
+                review.reason == TravelRules.Reason.FLIGHT -> "等待落地"
+                review.reason == TravelRules.Reason.CACHE -> "缓存 · 待确认"
+                else -> "待重新定位"
+            }
+            Text(labelText, fontSize = 10.sp, color = Td.WarmDeep, modifier = Modifier.padding(start = 30.dp))
+        } else if (sample != null) {
             Column(Modifier.padding(start = 30.dp)) {
                 if (sample.manual) {
                     Text("手动更正", fontSize = 10.sp, color = Td.AccentDeep)
+                } else if (sample.punch?.recoveredFrom != null) {
+                    val mark = if (sample.punch?.recoveredFrom == TravelRules.Reason.FLIGHT) "落地补打" else "已补打"
+                    Text(mark, fontSize = 10.sp, color = Td.AccentDeep)
                 }
                 // 这里仍是原始打卡的时刻和来源，没有定位点时不伪造时间。
                 sample.punch?.let { punch ->

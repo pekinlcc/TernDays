@@ -156,7 +156,8 @@ fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
                 dayPunches.firstOrNull { it.slot == Slot.MORNING },
                 dayPunches.firstOrNull { it.slot == Slot.EVENING },
                 dayPunches.firstOrNull { it.slot == Slot.EXTRA },
-            ).let { it.first || it.second } || (target == today && java.time.LocalTime.now().hour >= 12),
+            ).let { it.first || it.second } || !current?.awaiting.isNullOrEmpty() ||
+                (target == today && java.time.LocalTime.now().hour >= 12),
             existing = d?.overrides?.filter { it.localDate == target } ?: emptyList(),
             hasPunches = dayPunches.isNotEmpty(),
             onDismiss = { correcting = null },

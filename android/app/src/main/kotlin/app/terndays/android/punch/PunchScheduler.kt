@@ -4,12 +4,17 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
+import android.provider.Settings
 import app.terndays.android.Prefs
 import app.terndays.android.util.Intents
 import app.terndays.core.PunchRules
+import app.terndays.core.PendingPunch
+import app.terndays.core.TravelRules
 import app.terndays.core.Slot
-import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -24,8 +29,11 @@ object PunchScheduler {
     const val ACTION_RETRY = "app.terndays.action.PUNCH_RETRY"
     const val EXTRA_SLOT = "slot"
     const val EXTRA_RETRY = "retry"
+    const val EXTRA_DATE = "date"
+    const val ACTION_NETWORK = "app.terndays.action.PUNCH_NETWORK"
     private const val REQUEST_CODE = 1001
     private const val REQUEST_CODE_RETRY = 1002
+    private const val REQUEST_CODE_NETWORK = 1003
 
     fun scheduleNext(context: Context) {
         // 暂停自动打卡时不排闹钟,并撤掉已经排上的(开机 / 时区变化 / 回到应用都会走到这里)
@@ -39,6 +47,7 @@ object PunchScheduler {
         val intent = Intent(context, PunchReceiver::class.java)
             .setAction(ACTION_PUNCH)
             .putExtra(EXTRA_SLOT, slot.name)
+            .putExtra(EXTRA_DATE, next.toLocalDate().toString())
         val pi = PendingIntent.getBroadcast(
             context, REQUEST_CODE, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -47,19 +56,44 @@ object PunchScheduler {
         setWakeAlarm(context, next.toInstant().toEpochMilli(), pi)
     }
 
-    /**
-     * 定位失败后在补捕窗口内再试**一次**(判定见 :core PunchRules.retryAt:重试本身失败不再排,
-     * 窗口终点按决策日期算)。
-     * @return 排上的重试时刻(毫秒);null = 不该或来不及重试,调用方去发失败提醒
-     */
-    fun scheduleRetry(context: Context, decisionDate: LocalDate, slot: Slot, isRetry: Boolean): Long? {
+    fun airplaneMode(context: Context): Boolean =
+        Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
+
+    /** 飞行模式关闭和恢复网络只触发同一时段的重试，不能重新开始计数。 */
+    fun scheduleRetry(context: Context, review: PendingPunch, recovery: Boolean = false): Long? {
+        if (Prefs.punchPaused(context)) return null
         val zone = ZoneId.systemDefault()
-        val at = PunchRules.retryAt(decisionDate, slot, LocalDateTime.now(zone), isRetry) ?: return null
+        val now = LocalDateTime.now(zone)
+        val at = (if (recovery) TravelRules.recoveryTime(review, now, System.currentTimeMillis())
+            else TravelRules.nextRetry(review, now)) ?: return null
         val ms = at.atZone(zone).toInstant().toEpochMilli()
         return runCatching {
-            setWakeAlarm(context, ms, retryIntent(context, slot))
+            setWakeAlarm(context, ms, retryIntent(context, review))
             ms
         }.getOrNull()
+    }
+
+    /** 只在待确认且离线时等网络恢复。使用系统回调，无需常驻服务或实际联网。 */
+    fun watchNetwork(context: Context, review: PendingPunch) {
+        stopWatching(context)
+        if (Prefs.punchPaused(context) ||
+            TravelRules.recoveryTime(review, LocalDateTime.now(), System.currentTimeMillis()) == null) return
+        runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            if (cm.activeNetwork == null) {
+                val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+                cm.registerNetworkCallback(request, networkIntent(context))
+            }
+        }
+    }
+
+    private fun networkIntent(context: Context) = PendingIntent.getBroadcast(
+        context, REQUEST_CODE_NETWORK, Intent(context, PunchReceiver::class.java).setAction(ACTION_NETWORK),
+        PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    fun stopWatching(context: Context) {
+        runCatching { context.getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkIntent(context)) }
     }
 
     /**
@@ -96,15 +130,17 @@ object PunchScheduler {
 
     /** 该时段已经打上:撤掉还没触发的重试,免得到点又闪一次前台通知。 */
     fun cancelRetry(context: Context) {
+        stopWatching(context)
         runCatching {
-            context.getSystemService(AlarmManager::class.java).cancel(retryIntent(context, Slot.MORNING))
+            context.getSystemService(AlarmManager::class.java).cancel(retryIntent(context, null))
         }
     }
 
-    private fun retryIntent(context: Context, slot: Slot): PendingIntent {
+    private fun retryIntent(context: Context, review: PendingPunch?): PendingIntent {
         val intent = Intent(context, PunchReceiver::class.java)
             .setAction(ACTION_RETRY)
-            .putExtra(EXTRA_SLOT, slot.name)
+            .putExtra(EXTRA_SLOT, review?.slot?.name)
+            .putExtra(EXTRA_DATE, review?.date?.toString())
             .putExtra(EXTRA_RETRY, true)
         // 同一个 requestCode + FLAG_UPDATE_CURRENT:任何时刻最多只有一个重试在排队
         return PendingIntent.getBroadcast(

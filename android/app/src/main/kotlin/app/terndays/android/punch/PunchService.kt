@@ -13,11 +13,11 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
-import android.os.CancellationSignal
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -33,6 +33,9 @@ import app.terndays.android.widget.TernDaysWidgetProvider
 import app.terndays.core.CityResolver
 import app.terndays.core.Punch
 import app.terndays.core.PunchRules
+import app.terndays.core.PendingPunch
+import app.terndays.core.TravelRules
+import app.terndays.core.TravelRules.Reason
 import app.terndays.core.Slot
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -57,9 +60,9 @@ class PunchService : Service() {
     private var writing = 0
     /** 每轮定位的代次:过期的超时、迟到的回调一律作废 */
     private var generation = 0
-    private val cancelSignals = ArrayList<CancellationSignal>()
-    private val legacyListeners = ArrayList<LocationListener>()
+    private val listeners = ArrayList<LocationListener>()
     private var bestFix: Location? = null
+    private var airborne = false
     private var settleScheduled = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastStartId = 0
@@ -67,9 +70,12 @@ class PunchService : Service() {
     /**
      * 一次打卡的「决策上下文」:归属日期、时段、是否延迟,都在决定打这一次时就定下来。
      * 拿到定位后再重算会踩跨零点竞态——23:59 触发的晚点若 00:01 才拿到定位,
-     * 会被写成第二天并占掉次日的晚点槽。isRetry 决定失败后还要不要再排重试(只重试一次)。
+     * 会被写成第二天并占掉次日的晚点槽。
      */
-    private data class Decision(val date: LocalDate, val slot: Slot, val delayed: Boolean, val isRetry: Boolean)
+    private data class Decision(
+        val date: LocalDate, val slot: Slot, val delayed: Boolean,
+        val previous: PendingPunch?, val zone: ZoneId,
+    )
 
     /** 一轮定位拿不到位置的原因:决定提醒文案、以及要不要排重试。 */
     private enum class Failure { NO_FIX, LOCATION_OFF, PERMISSION }
@@ -106,6 +112,14 @@ class PunchService : Service() {
         val isRetry = intent?.getBooleanExtra(PunchScheduler.EXTRA_RETRY, false) == true
         val fromForeground = intent?.getBooleanExtra(EXTRA_FOREGROUND, false) == true
         val inWindow = PunchRules.slotInWindow(now.toLocalTime())
+        val date = intent?.getStringExtra(PunchScheduler.EXTRA_DATE)
+        if (requested != Slot.EXTRA && requested != null &&
+            ((date != null && date != now.toLocalDate().toString()) || (inWindow != null && requested != inWindow))
+        ) {
+            if (fromForeground) notifyRemind("打卡时间已过", "请在首页确认原时段的城市")
+            stopIfIdle()
+            return START_NOT_STICKY
+        }
         val slot = when {
             inWindow != null -> inWindow
             requested == Slot.EXTRA -> Slot.EXTRA // 首点：首次安装立即记录，不限时段
@@ -134,14 +148,20 @@ class PunchService : Service() {
             }
         }
 
+        val db = PunchDb.get(this)
+        val previous = db.reviews().firstOrNull { it.date == now.toLocalDate() && it.slot == slot }
+        if (isRetry && (previous == null || date == null || !TravelRules.canRetry(previous))) {
+            stopIfIdle()
+            return START_NOT_STICKY
+        }
         val decision = Decision(
             date = now.toLocalDate(),
             slot = slot,
             delayed = PunchRules.isDelayed(now.toLocalTime(), slot),
-            isRetry = isRetry,
+            previous = previous, zone = now.zone,
         )
 
-        if (PunchDb.get(this).hasPunch(decision.date, slot) ||
+        if (db.isSettled(decision.date, slot) ||
             pending.any { it.date == decision.date && it.slot == slot }
         ) {
             stopIfIdle()
@@ -187,6 +207,7 @@ class PunchService : Service() {
         val gen = generation
         locating = true
         bestFix = null
+        airborne = false
         settleScheduled = false
         // 最长要等 90 秒:Handler 按 uptime 计时,深睡时不走,必须持有唤醒锁
         acquireWakeLock()
@@ -213,19 +234,18 @@ class PunchService : Service() {
         }
 
         try {
-            if (Build.VERSION.SDK_INT >= 30) {
-                for (p in providers) {
-                    val signal = CancellationSignal()
-                    cancelSignals.add(signal)
-                    lm.getCurrentLocation(p, signal, mainExecutor) { loc -> onCandidate(gen, loc) }
+            // getCurrentLocation 可能立即重放上一城市的位置。本轮最多等待 90 秒，
+            // 取得可靠位置、超时或服务结束都立即注销。
+            for (p in providers) {
+                val listener = object : LocationListener {
+                    override fun onLocationChanged(location: Location) = onCandidate(gen, location)
+                    @Deprecated("Android 10 起不再调用")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) = Unit
+                    override fun onProviderEnabled(provider: String) = Unit
+                    override fun onProviderDisabled(provider: String) = Unit
                 }
-            } else {
-                for (p in providers) {
-                    val listener = LocationListener { loc -> onCandidate(gen, loc) }
-                    legacyListeners.add(listener)
-                    @Suppress("DEPRECATION")
-                    lm.requestSingleUpdate(p, listener, Looper.getMainLooper())
-                }
+                listeners.add(listener)
+                lm.requestLocationUpdates(p, 1_000L, 0f, listener, Looper.getMainLooper())
             }
         } catch (_: SecurityException) {
             deliver(gen, null, fromCache = false, failure = Failure.PERMISSION)
@@ -233,8 +253,10 @@ class PunchService : Service() {
         }
 
         handler.postDelayed({
-            // 超时兜底：用本轮最好的候选,没有就用最近的缓存位置（6 小时内），城市级别通常仍然正确
-            deliver(gen, bestFix ?: bestCached(lm), fromCache = bestFix == null, failure = Failure.NO_FIX)
+            // 即使系统的实时接口也可能返回旧位置，统一在交付时校验。
+            val cached = bestCached(lm)
+            val useCache = cached != null && isBetter(cached, bestFix)
+            deliver(gen, if (useCache) cached else bestFix, fromCache = useCache, failure = Failure.NO_FIX)
         }, TIMEOUT_MS)
     }
 
@@ -244,9 +266,20 @@ class PunchService : Service() {
      */
     private fun onCandidate(gen: Int, loc: Location?) {
         if (loc == null || gen != generation || !locating) return
+        val airplane = PunchScheduler.airplaneMode(this)
+        val fix = loc.fix()
+        if (pending.any { d -> d.previous?.let { System.currentTimeMillis() - fix.ageMs <= it.lastAttemptMs } == true }) return
+        val assessment = TravelRules.assess(fix, airplane)
+        if (fix.ageMs in 0..TravelRules.FRESH_MS && TravelRules.airborne(fix, airplane)) {
+            airborne = true
+            deliver(gen, loc, fromCache = false, failure = Failure.NO_FIX)
+            return
+        }
+        if (assessment == Reason.NO_FIX) return
         if (isBetter(loc, bestFix)) bestFix = loc
+        if (assessment != null) return // 不让旧的高精度点提前结束本轮定位
         val acc = bestFix?.takeIf { it.hasAccuracy() }?.accuracy
-        if (acc != null && acc <= GOOD_ACCURACY_M) {
+        if (acc != null && acc <= GOOD_ACCURACY_M && loc.provider == LocationManager.GPS_PROVIDER && !airplane) {
             deliver(gen, bestFix, fromCache = false, failure = Failure.NO_FIX)
             return
         }
@@ -258,9 +291,18 @@ class PunchService : Service() {
         }
     }
 
-    /** 有精度的优先；都有精度时误差小的优先。 */
+    private fun Location.fix() = TravelRules.Fix(
+        ageMs = TravelRules.ageMs(SystemClock.elapsedRealtimeNanos(), elapsedRealtimeNanos, System.currentTimeMillis(), time),
+        accuracyM = if (hasAccuracy()) accuracy.toDouble() else null,
+        speedMps = if (hasSpeed() && (!hasSpeedAccuracy() || speedAccuracyMetersPerSecond < 20)) speed.toDouble() else null,
+        altitudeM = if (hasAltitude() && (!hasVerticalAccuracy() || verticalAccuracyMeters < 500)) altitude else null,
+    )
+
     private fun isBetter(candidate: Location, current: Location?): Boolean {
         if (current == null) return true
+        val airplane = PunchScheduler.airplaneMode(this)
+        val valid = TravelRules.assess(candidate.fix(), airplane) == null
+        if (valid != (TravelRules.assess(current.fix(), airplane) == null)) return valid
         if (!candidate.hasAccuracy()) return false
         if (!current.hasAccuracy()) return true
         return candidate.accuracy < current.accuracy
@@ -269,24 +311,19 @@ class PunchService : Service() {
     private fun bestCached(lm: LocationManager): Location? = try {
         lm.allProviders
             .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
-            .maxByOrNull { it.time }
-            ?.takeIf { System.currentTimeMillis() - it.time < CACHE_MAX_AGE_MS }
+            .filter { it.fix().ageMs in 0..TravelRules.MAX_CACHE_MS }
+            .minByOrNull { it.fix().ageMs }
     } catch (_: SecurityException) {
         null
     }
 
     private fun stopLocationUpdates() {
-        cancelSignals.forEach { runCatching { it.cancel() } }
-        cancelSignals.clear()
         val lm = getSystemService(LocationManager::class.java)
-        legacyListeners.forEach { runCatching { lm.removeUpdates(it) } }
-        legacyListeners.clear()
+        listeners.forEach { runCatching { lm.removeUpdates(it) } }
+        listeners.clear()
     }
 
-    /**
-     * 结束一轮定位。location 为 null = 没拿到,按原因提醒/重试;
-     * 否则为本轮所有待决请求各落一条(已有记录的跳过)。
-     */
+    /** 空中坐标、过期缓存和不可靠的定位只生成待确认项，不参与城市匹配和统计。 */
     private fun deliver(gen: Int, location: Location?, fromCache: Boolean, failure: Failure) {
         if (gen != generation || !locating) return
         locating = false
@@ -295,12 +332,16 @@ class PunchService : Service() {
         val decisions = pending.toList()
         pending.clear()
 
-        if (location == null) {
+        val airplane = PunchScheduler.airplaneMode(this)
+        if (location == null && failure != Failure.NO_FIX && !(airplane && failure == Failure.LOCATION_OFF)) {
             decisions.forEach { onFailed(it, failure) }
             stopIfIdle()
             return
         }
 
+        val fix = location?.fix()
+        val flightSignal = airborne
+        val received = ZonedDateTime.now()
         writing++
         val app = applicationContext
         Thread {
@@ -310,8 +351,11 @@ class PunchService : Service() {
                 // 消掉真实边界（深圳/香港、珠海/澳门…）附近的最近邻模糊。
                 // 锚点 = 最近一条非改判打卡(当日有手动更正则以更正为准),防粘滞链自续期。
                 val db = PunchDb.get(app)
-                val accuracy = if (location.hasAccuracy()) location.accuracy.toDouble() else null
-                val candidates = Cities.get(app).nearestByCity(location.latitude, location.longitude, 3)
+                val accuracy = fix?.accuracyM
+                val candidates by lazy {
+                    requireNotNull(location)
+                    Cities.get(app).nearestByCity(location.latitude, location.longitude, 3)
+                }
                 // 锚点只取不晚于现在的记录(系统时间被拨到未来时打下的那条不能当锚)
                 val prev = db.latestAnchorPunch(System.currentTimeMillis())?.let { anchor ->
                     val key = db.overrideFor(anchor.localDate)?.cityKey ?: anchor.cityKey
@@ -320,18 +364,53 @@ class PunchService : Service() {
                         ageHours = (System.currentTimeMillis() - anchor.epochMs) / 3_600_000.0,
                     )
                 }
-                val resolution = CityResolver.resolve(candidates, accuracy, prev)
-                val match = resolution?.match
-                val zone = ZoneId.systemDefault()
-                val nowMs = System.currentTimeMillis()
+                val resolution by lazy { CityResolver.resolve(candidates, accuracy, prev) }
+                val nowMs = received.toInstant().toEpochMilli()
                 for (d in decisions) {
-                    if (db.hasPunch(d.date, d.slot)) continue
+                    if (Prefs.punchPaused(app) || db.isSettled(d.date, d.slot)) continue
+                    val shiftedSlot = received.zone != d.zone && PunchRules.slotInWindow(received.toLocalTime()) != d.slot
+                    val reason = TravelRules.reviewReason(
+                        fix, airplane, flightSignal, d.previous, nowMs, received.toLocalDate() != d.date || shiftedSlot,
+                    )
+                    if (reason != null) {
+                        if (d.slot == Slot.EXTRA) {
+                            recordAttempt(d.slot, "no_fix", "首点定位不可靠，稍后打开应用再试")
+                            continue
+                        }
+                        val suggestion = if (location != null && fix != null && fix.ageMs in 0..TravelRules.MAX_CACHE_MS &&
+                            (reason == Reason.CACHE || reason == Reason.POOR)) resolution?.match else null
+                        val review = PendingPunch(
+                            d.date, d.slot, reason, (d.previous?.attempts ?: 0) + 1, nowMs,
+                            suggestion?.cityKey, suggestion?.cityName,
+                        )
+                        if (db.saveAttempt(null, review)) {
+                            val retry = if (failure == Failure.LOCATION_OFF && !airplane) null
+                                else PunchScheduler.scheduleRetry(app, review)
+                            PunchScheduler.watchNetwork(app, review)
+                            val detail = when (reason) {
+                                Reason.FLIGHT -> "疑似在途，等待落地"
+                                Reason.CACHE -> "缓存位置待确认"
+                                Reason.POOR -> "定位精度不足"
+                                Reason.NO_FIX -> "未取得可靠位置"
+                            }
+                            recordAttempt(d.slot, "review", detail, retry)
+                            TernDaysWidgetProvider.updateAll(app)
+                            if (retry == null) remindOnce(
+                                d.date, d.slot, "review", "${slotLabel(d.slot)}的城市待确认",
+                                "请打开首页确认城市，跨日后不会用新位置补记前一天。",
+                                punchAction = review.inWindow(LocalDateTime.now()),
+                            )
+                        }
+                        continue
+                    }
+                    requireNotNull(location)
+                    val match = resolution?.match
                     val punch = Punch(
                         // 归属日期/时段/延迟一律取决策时刻:跨零点拿到的定位不会跑到第二天去
                         localDate = d.date,
                         slot = d.slot,
                         epochMs = nowMs,
-                        zoneId = zone.id,
+                        zoneId = d.zone.id,
                         lat = location.latitude,
                         lng = location.longitude,
                         accuracyM = accuracy,
@@ -340,8 +419,9 @@ class PunchService : Service() {
                         delayed = d.delayed,
                         fromCache = fromCache,
                         viaContext = resolution?.viaContext == true,
+                        recoveredFrom = d.previous?.reason,
                     )
-                    if (db.insertPunch(punch)) {
+                    if (db.saveAttempt(punch, null)) {
                         saved = true
                         recordAttempt(d.slot, "ok", punch.cityName + if (fromCache) " · 缓存位置" else "")
                     }
@@ -387,14 +467,7 @@ class PunchService : Service() {
                 recordAttempt(d.slot, "permission", "缺定位权限")
                 remindOnce(d.date, d.slot, "perm", PERM_TITLE, PERM_TEXT)
             }
-            Failure.NO_FIX -> {
-                // 窗口内还有时间且这次不是重试:10 分钟后自己再试一次(只一次)
-                val retryAt = PunchScheduler.scheduleRetry(this, d.date, d.slot, d.isRetry)
-                recordAttempt(d.slot, "no_fix", "没拿到定位", retryAt)
-                if (retryAt == null) {
-                    remindOnce(d.date, d.slot, "fail", "${slotLabel(d.slot)}打卡失败", FAIL_TEXT, punchAction = true)
-                }
-            }
+            Failure.NO_FIX -> Unit // 可恢复失败已由 deliver 保存待确认项并处理重试
         }
     }
 
@@ -465,7 +538,6 @@ class PunchService : Service() {
         private const val SETTLE_MS = 12_000L
         /** 误差小于此值即视为够准,不再等待 */
         private const val GOOD_ACCURACY_M = 80f
-        private const val CACHE_MAX_AGE_MS = 6 * 60 * 60 * 1000L
 
         /** 由用户在前台触发(打开应用):此时「仅使用期间」的定位权限也够用 */
         const val EXTRA_FOREGROUND = "foreground"
@@ -498,6 +570,7 @@ class PunchService : Service() {
                 val intent = Intent(context, PunchService::class.java)
                     .putExtra(EXTRA_FOREGROUND, true)
                     .putExtra(PunchScheduler.EXTRA_SLOT, punchSlot.name)
+                    .putExtra(PunchScheduler.EXTRA_DATE, LocalDate.now().toString())
                 val pi = PendingIntent.getForegroundService(
                     context, REQUEST_PUNCH_NOW, intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -515,8 +588,12 @@ class PunchService : Service() {
             Slot.EXTRA -> "首点"
         }
 
-        fun start(context: Context, slot: Slot?, isRetry: Boolean = false, fromForeground: Boolean = false) {
+        fun start(
+            context: Context, slot: Slot?, isRetry: Boolean = false, fromForeground: Boolean = false,
+            date: String? = LocalDate.now().toString(),
+        ) {
             val intent = Intent(context, PunchService::class.java)
+            intent.putExtra(PunchScheduler.EXTRA_DATE, date)
             if (slot != null) intent.putExtra(PunchScheduler.EXTRA_SLOT, slot.name)
             if (isRetry) intent.putExtra(PunchScheduler.EXTRA_RETRY, true)
             if (fromForeground) intent.putExtra(EXTRA_FOREGROUND, true)
@@ -557,12 +634,17 @@ class PunchService : Service() {
                     val now = LocalDateTime.now()
                     val slot = PunchRules.slotToBackfill(
                         now,
-                        hasMorning = db.hasPunch(now.toLocalDate(), Slot.MORNING),
-                        hasEvening = db.hasPunch(now.toLocalDate(), Slot.EVENING),
+                        hasMorning = db.isSettled(now.toLocalDate(), Slot.MORNING),
+                        hasEvening = db.isSettled(now.toLocalDate(), Slot.EVENING),
                     )
                     when {
-                        slot != null -> start(app, slot, fromForeground = fromForeground)
-                        !db.hasAnyPunch() -> start(app, Slot.EXTRA, fromForeground = fromForeground)
+                        slot != null -> {
+                            val current = db.reviews().firstOrNull { it.inWindow(now) }
+                            if (fromForeground || current == null || TravelRules.canRetry(current)) {
+                                start(app, slot, fromForeground = fromForeground, date = now.toLocalDate().toString())
+                            }
+                        }
+                        !db.hasAnyPunch() && db.recordCount() == 0 -> start(app, Slot.EXTRA, fromForeground = fromForeground)
                     }
                 } catch (_: Exception) {
                     // 补打检查失败不影响主流程,下次打开再试
