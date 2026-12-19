@@ -20,7 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,15 +52,12 @@ fun CityPicker(
     var query by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { Cities.get(context) } }
     // null = 正在搜
-    val results by produceState<List<CityMatcher.SearchHit>?>(emptyList(), query) {
-        val q = query.trim()
-        if (q.isEmpty()) {
-            value = emptyList()
-            return@produceState
-        }
-        value = null
+    val q = query.trim()
+    var results by remember(q) { mutableStateOf<List<CityMatcher.SearchHit>?>(if (q.isEmpty()) emptyList() else null) }
+    LaunchedEffect(q) {
+        if (q.isEmpty()) return@LaunchedEffect
         delay(150)
-        value = withContext(Dispatchers.IO) { Cities.get(context).search(q, 12) }
+        results = withContext(Dispatchers.IO) { Cities.get(context).search(q, 12) }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

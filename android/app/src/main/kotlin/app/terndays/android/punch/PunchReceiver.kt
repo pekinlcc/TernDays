@@ -3,9 +3,10 @@ package app.terndays.android.punch
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import app.terndays.android.Prefs
 import app.terndays.android.DataBus
+import app.terndays.android.Prefs
 import app.terndays.android.db.PunchDb
+import app.terndays.android.widget.TernDaysWidgetProvider
 import app.terndays.core.Slot
 import java.time.LocalDateTime
 
@@ -25,6 +26,7 @@ class PunchReceiver : BroadcastReceiver() {
                         if (at != null && last?.result == "review" && last.slot == review.slot.name) {
                             Prefs.setLastAttempt(context, last.copy(retryAtMs = at))
                             DataBus.bump()
+                            runCatching { TernDaysWidgetProvider.pushAllSync(context) }
                         }
                     }
                 } finally {

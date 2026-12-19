@@ -1,12 +1,87 @@
 package app.terndays.core
 
-/**
- * 桌面小组件展示内容（纯函数，便于单测；Android/iOS 共用同一口径）。
- * 只保留最关键的信息：Top N 城市及天数。
- */
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+/** 桌面和设置预览共用的年度排行及当日打卡状态。 */
 object WidgetSummary {
 
-    data class CityLine(val name: String, val days: String)
+    data class CityLine(val name: String, val days: String, val key: String)
+
+    data class Today(
+        val status: String,
+        val morning: String,
+        val evening: String,
+        val morningTime: String,
+        val eveningTime: String,
+        val next: String,
+        val complete: Boolean,
+        val pending: Boolean,
+    )
+
+    private val clock = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
+    fun today(
+        now: ZonedDateTime, punches: List<Punch>, overrides: List<DayOverride>,
+        reviews: List<PendingPunch>, paused: Boolean, retryAtMs: Long? = null,
+        setup: Boolean = true, needsAttention: Boolean = false,
+    ): Today {
+        val date = now.toLocalDate()
+        fun sample(slot: Slot) = punches.firstOrNull { it.localDate == date && it.slot == slot }
+        val (am, pm) = DayCounting.halfSamples(
+            sample(Slot.MORNING), sample(Slot.EVENING), sample(Slot.EXTRA),
+            overrides.filter { it.localDate == date },
+        )
+        val awaiting = reviews.filter { it.date == date }
+        fun label(slot: Slot, value: DayCounting.HalfSample?): String = when {
+            awaiting.any { it.slot == slot } -> "待确认"
+            value != null -> value.cityName
+            !setup -> "未开启"
+            paused -> "已暂停"
+            slot !in PunchRules.pendingSlots(now.hour) -> "未记录"
+            else -> "待打卡"
+        }
+        fun time(slot: Slot, value: DayCounting.HalfSample?, target: String): String {
+            if (value == null || value.manual || awaiting.any { it.slot == slot }) return target
+            return value.punch?.let(Fmt::clock) ?: target
+        }
+        val firstPoint = listOfNotNull(am, pm).any { !it.manual && it.punch?.slot == Slot.EXTRA }
+        val complete = am != null && pm != null && !firstPoint
+        val status = when {
+            !setup -> "待设置"
+            awaiting.isNotEmpty() -> "待确认"
+            paused -> "已暂停"
+            complete -> "已打卡"
+            needsAttention -> "需处理"
+            firstPoint -> "含首点"
+            am != null -> "已记早间"
+            pm != null -> "已记晚间"
+            now.hour >= 12 -> "早间漏记"
+            else -> "待打卡"
+        }
+        val retry = retryAtMs?.takeIf { it > now.toInstant().toEpochMilli() }
+            ?.let { java.time.Instant.ofEpochMilli(it).atZone(now.zone) }
+        val target = PunchRules.nextPunchTime(now)
+        val next = when {
+            !setup -> "请打开应用"
+            paused -> "已暂停"
+            retry != null && awaiting.any { it.inWindow(now.toLocalDateTime()) && it.inWindow(retry.toLocalDateTime()) } ->
+                "${clock.format(retry)} 重试"
+            awaiting.isNotEmpty() -> "请确认城市"
+            needsAttention && !complete -> "请检查设置"
+            target.toLocalDate() > date -> "明早 07:00"
+            else -> "下次 ${clock.format(target)}"
+        }
+        return Today(status, label(Slot.MORNING, am), label(Slot.EVENING, pm),
+            time(Slot.MORNING, am, "07:00"), time(Slot.EVENING, pm, "17:00"), next,
+            complete && setup && !paused && awaiting.isEmpty(), awaiting.isNotEmpty())
+    }
+
+    /** 极窄或大字号时优先保证城市与天数完整，退回单列。 */
+    fun wide(widthDp: Int, heightDp: Int, scale: Float): Boolean =
+        widthDp >= 250 + 80 * (scale - 1).coerceAtLeast(0f) &&
+            (heightDp <= 0 || heightDp >= 28 + 76 * scale)
 
     data class Model(
         val yearLabel: String,          // "2026 年"
@@ -18,18 +93,18 @@ object WidgetSummary {
     fun build(stats: YearStats, topN: Int = 3): Model = Model(
         yearLabel = "${stats.year} 年",
         topCities = stats.cities.take(topN).map {
-            CityLine(it.cityName, DayCounting.formatDays(it.days))
+            CityLine(it.cityName, DayCounting.formatDays(it.days), it.cityKey)
         },
         newYearEmpty = stats.cities.isEmpty() && (stats.trackingSince?.let { it.year < stats.year } == true),
     )
 
     /**
      * 小组件竖向放得下几行城市(1–3)。与 tools/gen_widget_layouts.py 的布局一致:
-     * 上下内边距 32dp + 年份后最小间距 8dp + 行间 6dp 不随字号变;
-     * 年份(12sp,约 14 行高)与每行(天数 19sp,约 22 行高)随字号缩放。
+     * 预算按上下内边距 32dp、年份后 8dp 和行间 6dp 估算，实际剩余空间由布局均分。
+     * 年份约 14dp 行高，天数约 22dp 行高，随系统字号缩放。
      * 此前把整个阈值乘 fontScale,连不随字号变的边距也一起放大,大字号下平白少一行。
      *
-     * @param heightDp 启动器给的竖屏高度;0 = 没给尺寸,按标准 2×2 放满 3 行
+     * @param heightDp 启动器给的可用高度;0 = 没给尺寸,按标准 2×2 放满 3 行
      * @param fontScale 文字缩放(Android 14+ 为非线性缩放,调用方按 19sp 实测换算)
      */
     fun maxRows(heightDp: Int, fontScale: Float): Int {

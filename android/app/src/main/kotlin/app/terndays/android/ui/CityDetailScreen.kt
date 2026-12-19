@@ -6,11 +6,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,14 +30,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,13 +55,12 @@ import app.terndays.core.Punch
 import app.terndays.core.Slot
 import java.time.LocalDate
 import java.time.YearMonth
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.semantics.Role
 import kotlinx.coroutines.launch
 
 /** manual:这座城市这天的份额来自手动更正;provisional:进行中的今天,先算半天 */
-private data class CityDay(val weight: Double, val manual: Boolean, val provisional: Boolean)
+private data class CityDay(
+    val weight: Double, val manual: Boolean, val provisional: Boolean, val route: String, val awaiting: Set<Slot>,
+)
 
 @Composable
 fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
@@ -72,7 +80,7 @@ fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
     val cityDays: Map<LocalDate, CityDay> = remember(d) {
         d?.stats?.days?.mapNotNull { (date, attr) ->
             attr.shares.firstOrNull { it.cityKey == cityKey }
-                ?.let { date to CityDay(it.weight, it.manual, attr.provisional) }
+                ?.let { date to CityDay(it.weight, it.manual, attr.provisional, attr.shares.joinToString(" → ") { s -> s.cityName }, attr.awaiting) }
         }?.toMap() ?: emptyMap()
     }
     // 月历上别的日子也要画出来:记在其他城市的淡底,开始记录之后的无记录日空心描边
@@ -82,9 +90,11 @@ fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
             ?.keys ?: emptySet()
     }
     val missingDays: Set<LocalDate> = remember(d) { d?.stats?.unrecordedDates?.toSet() ?: emptySet() }
+    val awaitingDays = remember(d) { d?.stats?.days?.filterValues { it.awaiting.isNotEmpty() }?.keys.orEmpty() }
     val stat = d?.stats?.cities?.firstOrNull { it.cityKey == cityKey }
     val cityName = stat?.cityName ?: ""
 
+    var allMonths by rememberSaveable { mutableStateOf(false) }
     var month by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(d) {
         if (month == 0 && d != null) {
@@ -95,7 +105,7 @@ fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
 
     val punchesByDate = remember(d) { (d?.punches ?: emptyList()).groupBy { it.localDate } }
 
-    Column(Modifier.fillMaxSize().background(Td.Bg).statusBarsPadding().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().background(Td.Bg).statusBarsPadding().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(10.dp))
         ScreenHeader(cityName, onBack)
         Spacer(Modifier.height(12.dp))
@@ -103,40 +113,48 @@ fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
             if (load.failed) item { LoadErrorCard(load.retry) }
             item {
-                Row(Modifier.padding(horizontal = 2.dp), verticalAlignment = Alignment.Bottom) {
+                Row(Modifier.padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         stat?.let { DayCounting.formatDays(it.days) } ?: "0",
-                        fontSize = 32.sp, fontWeight = FontWeight.Bold, color = Td.AccentDeep, lineHeight = 32.sp,
+                        fontSize = 38.sp, fontWeight = FontWeight.Bold, color = Td.AccentDeep, lineHeight = 42.sp,
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text("天", fontSize = 13.sp, color = Td.Muted, modifier = Modifier.padding(bottom = 4.dp))
-                    Spacer(Modifier.weight(1f))
+                    Text("天", fontSize = 15.sp, color = Td.Muted, modifier = Modifier.padding(end = 8.dp))
+                    val provisional = if ((stat?.provisionalHalf ?: 0) > 0) "\n今天暂计 0.5 天" else ""
                     Text(
-                        "$year 年累计 · 全天 ${stat?.fullDays ?: 0} 天 + 半天 ${stat?.halfDays ?: 0} 次",
-                        fontSize = 12.sp, color = Td.Muted, modifier = Modifier.padding(bottom = 3.dp),
+                        "全天 ${stat?.fullDays ?: 0} 天 · 半天 ${stat?.halfDays ?: 0} 次$provisional",
+                        fontSize = 14.sp, color = Td.Muted, modifier = Modifier.weight(1f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.End,
                     )
                 }
             }
-            item {
-                if (month != 0) {
+            if (month != 0) {
+                item {
                     CalendarCard(
                         year = year, month = month, cityDays = cityDays,
-                        otherDays = otherDays, missingDays = missingDays, today = today,
-                        onPrev = { if (month > 1) month-- },
-                        onNext = { if (month < 12) month++ },
+                        otherDays = otherDays, missingDays = missingDays, awaitingDays = awaitingDays, today = today,
+                        onPrev = {
+                            month--
+                            allMonths = false
+                        },
+                        onNext = {
+                            month++
+                            allMonths = false
+                        },
                         onDayClick = { correcting = it },
                     )
                 }
             }
-            item {
-                Row(Modifier.padding(horizontal = 2.dp)) {
-                    Text("打卡明细", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Td.Muted)
-                    Spacer(Modifier.weight(1f))
-                    Text("点一天可更正城市", fontSize = 11.sp, color = Td.Faint)
+            if (month != 0) item {
+                Row(Modifier.padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (allMonths) "$year 年明细" else "${month}月明细", fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold, color = Td.Muted, modifier = Modifier.weight(1f))
+                    TdTextButton(if (allMonths) "查看本月" else "查看全年", fontSize = 13.sp) { allMonths = !allMonths }
                 }
             }
-            item {
-                DetailListCard(cityDays, punchesByDate, onRowClick = { correcting = it })
+            if (month != 0) item {
+                val shown = if (allMonths) cityDays else cityDays.filterKeys { it.monthValue == month }
+                DetailListCard(shown, punchesByDate, today, onRowClick = { correcting = it })
             }
             item { Spacer(Modifier.navigationBarsPadding().height(8.dp)) }
         }
@@ -148,6 +166,7 @@ fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
         val dayPunches = punchesByDate[target] ?: emptyList()
         CityCorrectDialog(
             date = target,
+            crossCity = (current?.shares?.size ?: 0) > 1,
             currentCityName = current?.shares?.joinToString(" + ") { it.cityName },
             // 在城市详情里点开的:本城排第一
             recentCities = listOf(cityKey to cityName).filter { it.second.isNotEmpty() } +
@@ -182,6 +201,7 @@ fun CityDetailScreen(cityKey: String, year: Int, onBack: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CalendarCard(
     year: Int,
@@ -189,6 +209,7 @@ private fun CalendarCard(
     cityDays: Map<LocalDate, CityDay>,
     otherDays: Set<LocalDate>,
     missingDays: Set<LocalDate>,
+    awaitingDays: Set<LocalDate>,
     today: LocalDate,
     onPrev: () -> Unit,
     onNext: () -> Unit,
@@ -201,7 +222,7 @@ private fun CalendarCard(
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    Modifier.size(48.dp).clickable(onClick = onPrev),
+                    Modifier.size(48.dp).clickable(enabled = month > 1, onClick = onPrev),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(
@@ -210,11 +231,11 @@ private fun CalendarCard(
                     ) { Icon(painterResource(R.drawable.ic_chev_left), "上个月", Modifier.size(16.dp), tint = Td.Ink) }
                 }
                 Text(
-                    "$year 年 $month 月", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink,
+                    "$year 年 $month 月", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink,
                     modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
                 Box(
-                    Modifier.size(48.dp).clickable(onClick = onNext),
+                    Modifier.size(48.dp).clickable(enabled = month < 12, onClick = onNext),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(
@@ -226,7 +247,7 @@ private fun CalendarCard(
             Row {
                 for (w in listOf("一", "二", "三", "四", "五", "六", "日")) {
                     Text(
-                        w, fontSize = 11.sp, color = Td.Faint, modifier = Modifier.weight(1f),
+                        w, fontSize = 13.sp, color = Td.Faint, modifier = Modifier.weight(1f),
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     )
                 }
@@ -240,6 +261,7 @@ private fun CalendarCard(
                             date, date?.let { cityDays[it] },
                             other = date != null && date in otherDays,
                             missing = date != null && date in missingDays,
+                            isToday = date == today, awaiting = date != null && date in awaitingDays,
                             // 过去的每一天都能点:补记 / 改到本城,不必先回设置页
                             clickable = date != null && !date.isAfter(today),
                             modifier = Modifier.weight(1f), onClick = onDayClick,
@@ -248,19 +270,16 @@ private fun CalendarCard(
                     repeat(7 - week.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Legend(LegendKind.FULL, "全天")
                 Legend(LegendKind.HALF, "半天")
-                Legend(LegendKind.PROVISIONAL, "进行中")
-                Spacer(Modifier.weight(1f))
-                Text(
-                    "本月 ${DayCounting.formatDays(monthSum)} 天",
-                    fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Td.AccentDeep,
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Legend(LegendKind.OTHER, "其他城市")
-                Legend(LegendKind.MISSING, "无记录")
+                if (awaitingDays.any { it.monthValue == month }) Legend(LegendKind.AWAITING, "待确认")
+                if (cityDays.any { it.key.monthValue == month && it.value.provisional }) Legend(LegendKind.PROVISIONAL, "进行中")
+                if (otherDays.any { it.monthValue == month }) Legend(LegendKind.OTHER, "其他城市")
+                if (missingDays.any { it.monthValue == month }) Legend(LegendKind.MISSING, "无记录")
+                Text("本月 ${DayCounting.formatDays(monthSum)} 天", fontSize = 13.sp, color = Td.AccentDeep,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.End)
             }
         }
     }
@@ -285,17 +304,20 @@ private fun DayCell(
     other: Boolean,
     missing: Boolean,
     clickable: Boolean,
+    isToday: Boolean,
+    awaiting: Boolean,
     modifier: Modifier,
     onClick: (LocalDate) -> Unit,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = if (isToday) RoundedCornerShape(50) else RoundedCornerShape(10.dp)
     val base = if (date != null && clickable) {
-        modifier.height(42.dp).clip(shape).clickable(role = Role.Button) { onClick(date) }
+        modifier.height(39.dp).clip(shape).clickable(role = Role.Button) { onClick(date) }
     } else {
-        modifier.height(42.dp)
+        modifier.height(39.dp)
     }
     val styled = when {
         date == null -> base
+        awaiting -> base.clip(shape).background(Td.WarmSoft)
         day != null && day.provisional -> base.halfFill(Td.WarmSoft, shape)
         day != null && day.weight >= 1.0 -> base.clip(shape).background(Td.AccentSoft)
         day != null -> base.halfFill(Td.AccentSoft, shape)
@@ -303,13 +325,25 @@ private fun DayCell(
         missing -> base.clip(shape).border(1.dp, Td.Border, shape)
         else -> base
     }
-    Box(styled, contentAlignment = Alignment.Center) {
+    val ring = if (isToday) styled.border(1.5.dp, Td.AccentDeep, shape) else styled
+    val label = when {
+        awaiting -> "待确认"
+        day?.provisional == true -> "暂计半天"
+        day != null -> "${day.route}，计 ${DayCounting.formatDays(day.weight)} 天"
+        other -> "其他城市"
+        missing -> "无记录"
+        else -> ""
+    }
+    Box(ring.semantics {
+        if (date != null) contentDescription = "${Fmt.monthDay(date)} $label"
+    }, contentAlignment = Alignment.Center) {
         if (date != null) {
             Text(
                 date.dayOfMonth.toString(),
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 fontWeight = if (day != null) FontWeight.SemiBold else FontWeight.Normal,
                 color = when {
+                    awaiting -> Td.WarmDeep
                     day == null -> Td.Faint
                     day.provisional -> Td.WarmDeep
                     day.weight >= 1.0 -> Td.AccentDeep
@@ -320,87 +354,78 @@ private fun DayCell(
     }
 }
 
-private enum class LegendKind { FULL, HALF, PROVISIONAL, OTHER, MISSING }
+private enum class LegendKind { FULL, HALF, PROVISIONAL, OTHER, MISSING, AWAITING }
 
 @Composable
 private fun Legend(kind: LegendKind, label: String) {
-    val shape = RoundedCornerShape(4.dp)
-    val m = Modifier.size(14.dp)
-    when (kind) {
-        LegendKind.FULL -> Box(m.clip(shape).background(Td.AccentSoft))
-        LegendKind.HALF -> Box(m.halfFill(Td.AccentSoft, shape))
-        LegendKind.PROVISIONAL -> Box(m.halfFill(Td.WarmSoft, shape))
-        LegendKind.OTHER -> Box(m.clip(shape).background(Td.NeutralSoft))
-        LegendKind.MISSING -> Box(m.clip(shape).border(1.dp, Td.Border, shape))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val shape = RoundedCornerShape(4.dp)
+        val m = Modifier.size(16.dp)
+        when (kind) {
+            LegendKind.AWAITING -> Box(m.clip(shape).background(Td.WarmSoft))
+            LegendKind.FULL -> Box(m.clip(shape).background(Td.AccentSoft))
+            LegendKind.HALF -> Box(m.halfFill(Td.AccentSoft, shape))
+            LegendKind.PROVISIONAL -> Box(m.halfFill(Td.WarmSoft, shape))
+            LegendKind.OTHER -> Box(m.clip(shape).background(Td.NeutralSoft))
+            LegendKind.MISSING -> Box(m.clip(shape).border(1.dp, Td.Border, shape))
+        }
+        Spacer(Modifier.width(5.dp))
+        Text(label, fontSize = 12.sp, color = Td.Muted)
+        Spacer(Modifier.width(12.dp))
     }
-    Spacer(Modifier.width(5.dp))
-    Text(label, fontSize = 11.sp, color = Td.Muted)
-    Spacer(Modifier.width(12.dp))
 }
 
 @Composable
 private fun DetailListCard(
     cityDays: Map<LocalDate, CityDay>,
     punchesByDate: Map<LocalDate, List<Punch>>,
+    today: LocalDate,
     onRowClick: (LocalDate) -> Unit,
 ) {
     val dates = cityDays.keys.sortedDescending()
     TdCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+        Column(Modifier.padding(8.dp)) {
             if (dates.isEmpty()) {
-                Text(
-                    "暂无记录", fontSize = 13.sp, color = Td.Faint,
+                Text("暂无记录", fontSize = 14.sp, color = Td.Muted,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp),
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                )
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             }
             dates.forEachIndexed { i, date ->
-                if (i > 0) HorizontalDivider(color = Td.Divider, thickness = 1.dp)
-                val day = cityDays[date]!!
-                val punches = punchesByDate[date] ?: emptyList()
-                val m = punches.firstOrNull { it.slot == Slot.MORNING }
-                val e = punches.firstOrNull { it.slot == Slot.EVENING }
-                val x = punches.firstOrNull { it.slot == Slot.EXTRA }
-                Row(
-                    Modifier.fillMaxWidth().clickable { onRowClick(date) }.padding(vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            "${date.monthValue}月${date.dayOfMonth}日 · ${Fmt.weekdayCn(date)}",
-                            fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink,
-                        )
-                        val detail = listOfNotNull(
-                            m?.let { it.epochMs to "早 ${Fmt.clock(it)} ${it.cityName}" },
-                            e?.let { it.epochMs to "晚 ${Fmt.clock(it)} ${it.cityName}" },
-                            x?.let { it.epochMs to "首 ${Fmt.clock(it)} ${it.cityName}" },
-                        ).sortedBy { it.first }.joinToString(" · ") { it.second }
-                        val sub = when {
-                            day.provisional -> listOf(detail, "今天先算半天,另半天打上后补满")
-                                .filter { it.isNotEmpty() }.joinToString(" · ")
-                            day.manual && detail.isEmpty() -> "手动补记"
-                            day.manual -> "已手动更正 · 当天打卡:$detail"
-                            detail.isEmpty() -> "无打卡记录"
-                            else -> detail
+                if (i > 0) HorizontalDivider(color = Td.Divider)
+                val day = cityDays.getValue(date)
+                val punches = punchesByDate[date].orEmpty().sortedBy { it.epochMs }
+                var expanded by rememberSaveable(date) { mutableStateOf(false) }
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(if (date == today) Td.AccentFaintBg else Td.Surface)
+                    .clickable(role = Role.Button, onClickLabel = "更正城市") { onRowClick(date) }
+                    .padding(horizontal = 10.dp, vertical = 9.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(Fmt.monthDay(date), fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink)
+                            Text(day.route, fontSize = 14.sp, color = Td.Muted)
+                            val notes = buildList {
+                                if (day.provisional) add("今天暂计")
+                                if (Slot.MORNING in day.awaiting) add("上半天待确认")
+                                if (Slot.EVENING in day.awaiting) add("下半天待确认")
+                                if (day.manual) add("手动更正")
+                                if (punches.any { it.recoveredFrom != null }) add("已补打")
+                            }
+                            if (notes.isNotEmpty()) Text(notes.joinToString(" · "), fontSize = 12.sp, color = Td.WarmDeep)
                         }
-                        Text(sub, fontSize = 12.sp, color = Td.Muted)
-                    }
-                    // 主标签永远说「算了多少」:全天 / 半天 / 进行中(暂时算半天,与跨城日的半天不是一回事);
-                    // 「手动」退为次级角标,且只在这座城市的份额确实来自更正时出现
-                    val (label, bg, fg) = when {
-                        day.provisional -> Triple("进行中", Td.WarmSoft, Td.WarmDeep)
-                        day.weight >= 1.0 -> Triple("全天", Td.AccentSoft, Td.AccentDeep)
-                        else -> Triple("半天", Td.AccentSoft, Td.AccentDeep)
-                    }
-                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = fg,
-                            modifier = Modifier.clip(RoundedCornerShape(999.dp)).background(bg)
-                                .padding(horizontal = 9.dp, vertical = 3.dp),
-                        )
-                        if (day.manual) {
-                            Text("手动", fontSize = 10.sp, color = Td.WarmDeep)
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = punches.isNotEmpty(),
+                                onClickLabel = if (expanded) "收起原始打卡" else "查看原始打卡") { expanded = !expanded }) {
+                            Text("${DayCounting.formatDays(day.weight)} 天", fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold, color = Td.AccentDeep,
+                                modifier = Modifier.clip(RoundedCornerShape(999.dp)).background(Td.AccentSoft)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp))
+                            if (punches.isNotEmpty()) Icon(painterResource(R.drawable.ic_chev_down),
+                                if (expanded) "收起" else "展开", Modifier.size(16.dp).rotate(if (expanded) 180f else 0f), tint = Td.Muted)
                         }
+                    }
+                    if (expanded) {
+                        Text("原始打卡  " + punches.joinToString(" · ") { "${Fmt.clock(it)} ${it.cityName}" },
+                            fontSize = 13.sp, color = Td.Muted, modifier = Modifier.padding(top = 8.dp))
                     }
                 }
             }

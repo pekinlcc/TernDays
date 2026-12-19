@@ -58,7 +58,7 @@ jobs:
 
       - name: Check widget layouts are generated
         run: |
-          # 三种外观 + 预览共 4 份布局由脚本生成,手改会漂移
+          # 三种外观 + 两种尺寸的预览共 5 份布局由脚本生成,手改会漂移
           python3 tools/gen_widget_layouts.py
           git diff --exit-code -- android/app/src/main/res/layout/ \
             || { echo "::error::小组件布局与 tools/gen_widget_layouts.py 的生成结果不一致,请改脚本后重新生成"; exit 1; }

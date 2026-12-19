@@ -6,9 +6,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +21,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -38,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -49,14 +49,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import app.terndays.android.R
+import app.terndays.core.DayCounting
 import app.terndays.core.Exporter
+import app.terndays.core.Slot
+import app.terndays.core.Thresholds
+import java.io.File
+import java.time.LocalDate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import androidx.compose.foundation.selection.selectableGroup
-import app.terndays.core.Thresholds
-import java.time.LocalDate
 
 @Composable
 fun ExportScreen(initialYear: Int, onBack: () -> Unit) {
@@ -175,8 +176,8 @@ fun ExportScreen(initialYear: Int, onBack: () -> Unit) {
             item {
                 // 有任何内容的日子都能预览:首装当天只有首点、纯手动补记的日子此前被滤掉,
                 // 导出页会完全没有预览
-                val rows = data?.let { Exporter.dailyRows(it.stats, it.punches) }
-                    ?.filter { it.morning != null || it.evening != null || it.extra != null || it.attribution.shares.isNotEmpty() }
+                val rows = data?.takeIf { incDaily }?.let { Exporter.dailyRows(it.stats, it.punches) }
+                    ?.filter { it.attribution.shares.isNotEmpty() || it.attribution.awaiting.isNotEmpty() }
                     ?.takeLast(3)
                 if (!rows.isNullOrEmpty()) {
                     TdCard(Modifier.fillMaxWidth()) {
@@ -184,14 +185,15 @@ fun ExportScreen(initialYear: Int, onBack: () -> Unit) {
                             Text("预览 · 每日明细", fontSize = 12.sp, color = Td.Faint)
                             PreviewRow(listOf("日期", "早7点", "晚5点", "计入"), header = true)
                             rows.forEach { r ->
+                                val (am, pm) = DayCounting.halfSamples(r.morning, r.evening, r.extra, emptyList())
                                 PreviewRow(
                                     listOf(
                                         "%02d-%02d".format(r.date.monthValue, r.date.dayOfMonth),
-                                        r.morning?.cityName ?: r.extra?.cityName?.let { "首 $it" } ?: "–",
-                                        r.evening?.cityName ?: "–",
-                                        r.attribution.shares.joinToString(" ") {
+                                        if (Slot.MORNING in r.attribution.awaiting) "待确认" else am?.cityName ?: "–",
+                                        if (Slot.EVENING in r.attribution.awaiting) "待确认" else pm?.cityName ?: "–",
+                                        r.attribution.shares.joinToString("\n") {
                                             it.cityName + (if (it.weight >= 1.0) " +1" else " +0.5")
-                                        },
+                                        }.ifEmpty { "待确认" },
                                     ),
                                 )
                             }
@@ -326,7 +328,7 @@ private fun PreviewRow(cells: List<String>, header: Boolean = false) {
                 c, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
                 color = if (header) Td.Faint else Td.Ink,
                 modifier = Modifier.weight(if (i == 3) 1.4f else 1f),
-                maxLines = 1,
+                softWrap = true,
             )
         }
     }

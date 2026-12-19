@@ -5,21 +5,18 @@ import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,27 +26,29 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import app.terndays.android.DataBus
 import app.terndays.android.Prefs
-import app.terndays.android.R
 import app.terndays.android.db.PunchDb
 import app.terndays.android.geo.Cities
 import app.terndays.android.punch.PunchScheduler
@@ -61,80 +60,71 @@ import app.terndays.core.MigrationCodec
 import app.terndays.core.Regions
 import app.terndays.core.Thresholds
 import app.terndays.core.WidgetStyle
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // ---------------------------------------------------------------------------
-// 桌面小组件外观:每个选项上方一张迷你预览(配色直接取小组件的颜色资源,深浅模式自动跟随)
-// ---------------------------------------------------------------------------
-
+/** 设置页直接渲染桌面 RemoteViews，数据、配色、字号和尺寸策略只维护一套。 */
 @Composable
-internal fun WidgetStyleCard() {
+internal fun WidgetStyleCard(tick: Int) {
     val context = LocalContext.current
     var style by remember { mutableStateOf(Prefs.widgetStyle(context)) }
+    var wide by rememberSaveable { mutableStateOf(false) }
+    var snapshot by remember { mutableStateOf<Result<TernDaysWidgetProvider.Snapshot>?>(null) }
+    var retry by remember { mutableStateOf(0) }
+    LaunchedEffect(tick, DataBus.version.intValue, retry) {
+        snapshot = loadCatching { withContext(Dispatchers.IO) { TernDaysWidgetProvider.loadModel(context) } }
+    }
     TdCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("外观", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink)
-            Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                WidgetStyle.entries.forEach { value ->
-                    val selected = value == style
-                    Column(
-                        Modifier.weight(1f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .selectable(selected = selected, role = Role.RadioButton) {
-                                style = value
-                                Prefs.setWidgetStyle(context, value)
-                                TernDaysWidgetProvider.updateAll(context)
-                            }
-                            .padding(4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        MiniWidget(value, selected)
-                        Text(
-                            value.label, fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) Td.AccentDeep else Td.Muted,
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("桌面预览", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink,
+                    modifier = Modifier.weight(1f))
+                Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ScopeChip("2 × 2", !wide) { wide = false }
+                    ScopeChip("4 × 2", wide) { wide = true }
+                }
+            }
+            val fontScale = LocalConfiguration.current.fontScale.coerceAtLeast(1f)
+            val h = (164 + 92 * (fontScale - 1)).dp
+            BoxWithConstraints(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Td.NeutralSoft)
+                    .padding(vertical = 10.dp), contentAlignment = Alignment.Center,
+            ) {
+                val w = if (wide) maxWidth - 12.dp else minOf(maxWidth, 166.dp + (fontScale - 1).times(72).dp)
+                val model = snapshot?.getOrNull()
+                if (model != null) {
+                    key(model, style, w, h, Td.dark) {
+                        AndroidView(
+                            modifier = Modifier.width(w).height(h),
+                            factory = { ctx ->
+                                TernDaysWidgetProvider.buildViews(ctx, model, style, w.value.toInt(), h.value.toInt(),
+                                    preview = true).apply(ctx, android.widget.FrameLayout(ctx))
+                            },
                         )
+                    }
+                } else if (snapshot?.isFailure == true) {
+                    TdTextButton("预览读取失败，点此重试") { retry++ }
+                } else {
+                    Text("正在读取预览…", Modifier.height(h), color = Td.Muted)
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                WidgetStyle.entries.forEach { value ->
+                    ScopeChip(value.label, style == value) {
+                        style = value
+                        Prefs.setWidgetStyle(context, value)
+                        TernDaysWidgetProvider.updateAll(context)
                     }
                 }
             }
-            Text(style.androidHint, fontSize = 12.sp, color = Td.Muted, lineHeight = 18.sp)
-        }
-    }
-}
-
-@Composable
-private fun MiniWidget(style: WidgetStyle, selected: Boolean) {
-    val shape = RoundedCornerShape(12.dp)
-    val bg: Modifier = when (style) {
-        WidgetStyle.PLAIN -> Modifier.background(colorResource(R.color.widgetSurface))
-        WidgetStyle.MATERIAL -> Modifier.background(colorResource(R.color.widgetMaterialBase))
-        WidgetStyle.GRADIENT -> Modifier.background(
-            Brush.verticalGradient(listOf(colorResource(R.color.widgetGradTop), colorResource(R.color.widgetGradBottom))),
-        )
-    }
-    val (year, primary) = when (style) {
-        WidgetStyle.GRADIENT -> colorResource(R.color.widgetOnBrandYear) to colorResource(R.color.widgetOnBrand)
-        else -> colorResource(R.color.widgetAccent) to colorResource(R.color.widgetPrimary)
-    }
-    Column(
-        Modifier.fillMaxWidth().height(72.dp).clip(shape).then(bg)
-            .border(if (selected) 2.dp else 1.dp, if (selected) Td.Accent else Td.Border, shape)
-            .padding(horizontal = 8.dp, vertical = 7.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        Box(Modifier.width(22.dp).height(5.dp).clip(RoundedCornerShape(3.dp)).background(year))
-        repeat(3) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.width(24.dp).height(5.dp).clip(RoundedCornerShape(3.dp)).background(primary.copy(alpha = 0.85f)))
-                Spacer(Modifier.weight(1f))
-                Box(Modifier.width(12.dp).height(6.dp).clip(RoundedCornerShape(3.dp)).background(primary))
-            }
+            Text("在桌面添加 2×2 或 4×2。拉宽可看早晚打卡，点城市可看明细。", fontSize = 12.sp,
+                lineHeight = 18.sp, color = Td.Muted)
         }
     }
 }
@@ -302,6 +292,7 @@ internal fun DataCard() {
                 Switch(checked = paused, onCheckedChange = { v ->
                     paused = v
                     Prefs.setPunchPaused(app, v)
+                    TernDaysWidgetProvider.updateAll(app)
                     if (v) {
                         PunchScheduler.cancelAll(app)
                     } else {

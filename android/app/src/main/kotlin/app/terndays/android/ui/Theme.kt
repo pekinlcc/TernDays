@@ -21,7 +21,8 @@ object Td {
 
     val Ink: Color get() = if (dark) Color(0xFFE8EEF3) else Color(0xFF1F2B38)
     val Muted: Color get() = if (dark) Color(0xFFA8B6C2) else Color(0xFF5F6F7E)
-    val Faint: Color get() = if (dark) Color(0xFF7E8C99) else Color(0xFF7A8894)
+    val Faint: Color get() = if (dark) Color(0xFF98ADBD) else Color(0xFF667684)
+    val Progress: Color get() = if (dark) Color(0xFF6AAAD0) else Color(0xFF65B5DE)
     val Border: Color get() = if (dark) Color(0xFF2C3A4A) else Color(0xFFE4E9EE)
     val Divider: Color get() = if (dark) Color(0xFF26313E) else Color(0xFFEEF2F5)
     val Bg: Color get() = if (dark) Color(0xFF141C26) else Color(0xFFF4F6F8)

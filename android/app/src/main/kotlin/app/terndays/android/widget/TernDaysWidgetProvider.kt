@@ -1,64 +1,60 @@
 package app.terndays.android.widget
 
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
-import android.app.AlarmManager
 import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
-import app.terndays.android.R
 import app.terndays.android.Prefs
+import app.terndays.android.R
 import app.terndays.android.db.PunchDb
 import app.terndays.android.ui.MainActivity
+import app.terndays.android.util.Perms
 import app.terndays.core.DayCounting
 import app.terndays.core.WidgetStyle
 import app.terndays.core.WidgetSummary
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZonedDateTime
+import kotlin.math.roundToInt
 
-/**
- * 2×2 桌面小组件:今年 Top 3 城市及天数,三行等权重(同字号同色)。
- * 不做周期轮询(updatePeriodMillis=0):数据只在打卡时变化,
- * 由打卡 / 补记 / 开机 / 添加小组件 / 切换外观 / 时区变化时主动刷新,另加每天零点一次(半天补满、元旦换年)。
- */
-class TernDaysWidgetProvider : AppWidgetProvider() {
+/** 两个选择器入口，拖动宽度可在单栏和双栏间切换。 */
+class WideWidgetProvider : TernDaysWidgetProvider()
 
-    /**
-     * 广播里的耗时活统一走这里:goAsync 保活 + 后台线程 + 吞掉一切异常。
-     * 裸线程里的异常会直接杀掉进程,小组件读库失败不该带崩应用(此前三处各写一遍,改尺寸那处漏了 catch)。
-     */
+open class TernDaysWidgetProvider : AppWidgetProvider() {
+
+    internal data class Snapshot(val year: Int, val rank: WidgetSummary.Model, val today: WidgetSummary.Today)
+
     private fun runAsync(block: () -> Unit) {
         val pending = goAsync()
         Thread {
             try {
                 block()
-            } catch (_: Throwable) {
+            } catch (e: Exception) {
+                Log.w("TernDaysWidget", "刷新失败", e)
             } finally {
                 pending.finish()
             }
         }.start()
     }
 
-    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) = runAsync {
-        push(context, manager, ids)
-        scheduleMidnightRefresh(context)
-    }
+    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) =
+        runAsync { refresh(context, manager, ids) }
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == ACTION_MIDNIGHT) {
-            // 天数会在零点自己变化(昨天的半天补满 1 天、元旦换年),必须主动刷一次
-            runAsync {
-                pushAllSync(context)
-                scheduleMidnightRefresh(context)
-            }
-            return
+            runAsync { refresh(context) }
+        } else {
+            super.onReceive(context, intent)
         }
-        super.onReceive(context, intent)
     }
 
     override fun onEnabled(context: Context) {
@@ -66,14 +62,14 @@ class TernDaysWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDisabled(context: Context) {
-        cancelMidnightRefresh(context)
+        scheduleMidnightRefresh(context)
     }
 
     /** 用户拖拽改尺寸后按新高度决定显示几行。 */
     override fun onAppWidgetOptionsChanged(
         context: Context, manager: AppWidgetManager, appWidgetId: Int, newOptions: Bundle,
     ) = runAsync {
-        push(context, manager, intArrayOf(appWidgetId))
+        refresh(context, manager, intArrayOf(appWidgetId))
     }
 
     companion object {
@@ -81,8 +77,12 @@ class TernDaysWidgetProvider : AppWidgetProvider() {
         private val CITY_NAME_IDS = intArrayOf(R.id.widget_city_1, R.id.widget_city_2, R.id.widget_city_3)
         private val CITY_DAYS_IDS = intArrayOf(R.id.widget_days_1, R.id.widget_days_2, R.id.widget_days_3)
 
-        /** 第 2、3 行前面的弹性间距:行不显示时一并收掉,免得留一段空白 */
-        private val CITY_GAP_IDS = intArrayOf(View.NO_ID, R.id.widget_gap_2, R.id.widget_gap_3)
+        private val CITY_GAP_IDS = intArrayOf(R.id.widget_gap_1, R.id.widget_gap_2, R.id.widget_gap_3)
+        private val UNIT_IDS = intArrayOf(R.id.widget_unit_1, R.id.widget_unit_2, R.id.widget_unit_3)
+
+        private fun allIds(context: Context, manager: AppWidgetManager) =
+            manager.getAppWidgetIds(ComponentName(context, TernDaysWidgetProvider::class.java)) +
+                manager.getAppWidgetIds(ComponentName(context, WideWidgetProvider::class.java))
 
         const val ACTION_MIDNIGHT = "app.terndays.action.WIDGET_MIDNIGHT"
         private const val MIDNIGHT_REQUEST_CODE = 2001
@@ -102,7 +102,7 @@ class TernDaysWidgetProvider : AppWidgetProvider() {
         fun scheduleMidnightRefresh(context: Context) {
             val app = context.applicationContext
             val manager = AppWidgetManager.getInstance(app)
-            if (manager.getAppWidgetIds(ComponentName(app, TernDaysWidgetProvider::class.java)).isEmpty()) return
+            if (allIds(app, manager).isEmpty()) return cancelMidnightRefresh(app)
             val at = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault())
                 .toInstant().toEpochMilli() + 5_000
             runCatching {
@@ -117,47 +117,68 @@ class TernDaysWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        /** 打卡 / 补记后调用,后台线程刷新所有实例(应用进程存活场景)。 */
+        private val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        private val queued = java.util.concurrent.atomic.AtomicBoolean()
+
+        /** 合并并发刷新。运行中又有新数据时排在本轮之后，避免旧榜单覆盖新榜单。 */
         fun updateAll(context: Context) {
             val app = context.applicationContext
-            Thread {
-                runCatching {
-                    pushAllSync(app)
-                    scheduleMidnightRefresh(app)
-                }
-            }.apply { isDaemon = true }.start()
-        }
-
-        /** 同步刷新:广播接收器等短生命周期场景用(配合 goAsync,防止进程提前被杀)。 */
-        fun pushAllSync(context: Context) {
-            val app = context.applicationContext
-            val manager = AppWidgetManager.getInstance(app)
-            val ids = manager.getAppWidgetIds(ComponentName(app, TernDaysWidgetProvider::class.java))
-            if (ids.isEmpty()) return
-            push(app, manager, ids)
-        }
-
-        private fun push(context: Context, manager: AppWidgetManager, ids: IntArray) {
-            val model = loadModel(context)
-            ids.forEach { id ->
-                // 竖屏高度 = OPTION_APPWIDGET_MAX_HEIGHT(MIN_HEIGHT 是横屏值,会偏小)
-                val heightDp = runCatching {
-                    manager.getAppWidgetOptions(id).getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)
-                }.getOrDefault(0)
-                manager.updateAppWidget(id, buildViews(context, model, heightDp))
+            if (queued.getAndSet(true)) return
+            executor.execute {
+                queued.set(false)
+                runCatching { refresh(app) }.onFailure { Log.w("TernDaysWidget", "刷新失败", it) }
             }
         }
 
-        private fun loadModel(context: Context): WidgetSummary.Model {
-            val today = LocalDate.now()
+        fun pushAllSync(context: Context) = refresh(context.applicationContext)
+
+        @Synchronized
+        private fun refresh(
+            context: Context, manager: AppWidgetManager = AppWidgetManager.getInstance(context),
+            ids: IntArray = allIds(context, manager),
+        ) {
+            if (ids.isEmpty()) return
+            try {
+                val model = loadModel(context)
+                val style = Prefs.widgetStyle(context)
+                ids.forEach { id ->
+                    runCatching {
+                        val opts = manager.getAppWidgetOptions(id)
+                        val wide = manager.getAppWidgetInfo(id)?.provider?.className == WideWidgetProvider::class.java.name
+                        fun size(key: String, fallback: Int) = opts.getInt(key).takeIf { it > 0 } ?: fallback
+                        val width = size(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, if (wide) 340 else 166)
+                        val height = size(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 158)
+                        val landscapeWidth = size(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, width)
+                        val landscapeHeight = size(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, height)
+                        val portrait = buildViews(context, model, style, width, height)
+                        val views = if (landscapeWidth == width && landscapeHeight == height) portrait
+                        else RemoteViews(buildViews(context, model, style, landscapeWidth, landscapeHeight), portrait)
+                        manager.updateAppWidget(id, views)
+                    }.onFailure { Log.w("TernDaysWidget", "组件刷新失败", it) }
+                }
+            } finally {
+                scheduleMidnightRefresh(context)
+            }
+        }
+
+        internal fun loadModel(context: Context): Snapshot {
+            val now = ZonedDateTime.now()
+            val date = now.toLocalDate()
             val db = PunchDb.get(context)
-            val stats = DayCounting.computeYearStats(
-                today.year, today, db.punchesForYear(today.year), db.overridesForYear(today.year),
-                nowHour = java.time.LocalTime.now().hour,
-                earliestRecordDate = db.earliestRecordDate(),
-                reviews = db.reviews(),
-            )
-            return WidgetSummary.build(stats)
+            val punches = db.punchesForYear(now.year)
+            val overrides = db.overridesForYear(now.year)
+            val reviews = db.reviews()
+            val stats = DayCounting.computeYearStats(now.year, date, punches, overrides,
+                now.hour, db.earliestRecordDate(), reviews)
+            val attempt = Prefs.lastAttempt(context)
+            val retry = attempt?.takeIf { a ->
+                a.result == "review" && reviews.any { it.inWindow(now.toLocalDateTime()) && it.slot.name == a.slot }
+            }?.retryAtMs
+            val blocked = attempt?.result == "blocked" &&
+                java.time.Instant.ofEpochMilli(attempt.atMs).atZone(now.zone).toLocalDate() == date
+            val today = WidgetSummary.today(now, punches, overrides, reviews, Prefs.punchPaused(context), retry,
+                Prefs.onboardingDone(context), blocked || Perms.missing(context) != null)
+            return Snapshot(now.year, WidgetSummary.build(stats), today)
         }
 
         private fun layoutFor(style: WidgetStyle): Int = when (style) {
@@ -166,67 +187,94 @@ class TernDaysWidgetProvider : AppWidgetProvider() {
             WidgetStyle.GRADIENT -> R.layout.widget_style_gradient
         }
 
-        private fun buildViews(context: Context, model: WidgetSummary.Model, heightDp: Int): RemoteViews {
-            // 三种外观共用同一套层级与 id,只换布局(底面 drawable + 文字配色):
-            // 颜色写在布局 XML 里,由启动器按它自己的深浅模式解析,比运行时 setTextColor 可靠
-            val views = RemoteViews(context.packageName, layoutFor(Prefs.widgetStyle(context)))
-            views.setTextViewText(R.id.widget_year, model.yearLabel)
-
-            // 矮格子放不下三行就少显示一行,宁可少显示也不截断(0 = 启动器没给尺寸,按标准 2×2 处理)。
-            // 只有文字随字号缩放,边距不随;Android 14+ 是非线性缩放,按天数的 19sp 实测换算
-            val dm = context.resources.displayMetrics
-            val textScale = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 19f, dm) / (19f * dm.density)
-            val maxRows = WidgetSummary.maxRows(heightDp, textScale)
-            for (i in CITY_ROW_IDS.indices) {
-                val line = model.topCities.getOrNull(i)?.takeIf { i < maxRows }
-                bindRow(views, CITY_ROW_IDS[i], CITY_NAME_IDS[i], CITY_DAYS_IDS[i], line)
-                if (CITY_GAP_IDS[i] != View.NO_ID) {
-                    views.setViewVisibility(CITY_GAP_IDS[i], if (line == null) View.GONE else View.VISIBLE)
-                }
-            }
-            views.setViewVisibility(
-                R.id.widget_empty,
-                if (model.topCities.isEmpty()) View.VISIBLE else View.GONE,
-            )
-            val emptyText = if (model.newYearEmpty) {
-                context.getString(R.string.widget_empty_new_year, LocalDate.now().year)
-            } else {
-                context.getString(R.string.widget_empty)
-            }
-            views.setTextViewText(R.id.widget_empty, emptyText)
-
-            val unit = context.getString(R.string.widget_unit_day)
-            views.setContentDescription(
-                R.id.widget_root,
-                if (model.topCities.isEmpty()) {
-                    "${model.yearLabel},$emptyText"
-                } else {
-                    buildString {
-                        append(model.yearLabel)
-                        // 只念真正显示出来的行,别念被收掉的城市
-                        model.topCities.take(maxRows).forEach {
-                            append(",").append(it.name).append(" ").append(it.days).append(" ").append(unit)
-                        }
-                    }
-                },
-            )
-
-            val pi = PendingIntent.getActivity(
-                context, 0, Intent(context, MainActivity::class.java),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            views.setOnClickPendingIntent(R.id.widget_root, pi)
-            return views
+        private fun open(context: Context, year: Int, city: String? = null): PendingIntent {
+            val data = Uri.Builder().scheme("terndays").authority("widget").appendPath(year.toString())
+            if (city != null) data.appendPath(city)
+            val intent = Intent(context, MainActivity::class.java).setData(data.build())
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            return PendingIntent.getActivity(context, 0, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         }
 
-        private fun bindRow(views: RemoteViews, rowId: Int, nameId: Int, daysId: Int, line: WidgetSummary.CityLine?) {
-            if (line == null) {
-                views.setViewVisibility(rowId, View.GONE)
-            } else {
-                views.setViewVisibility(rowId, View.VISIBLE)
-                views.setTextViewText(nameId, line.name)
-                views.setTextViewText(daysId, line.days)
+        internal fun buildViews(
+            context: Context, model: Snapshot, style: WidgetStyle, width: Int, height: Int, preview: Boolean = false,
+        ): RemoteViews {
+            val dm = context.resources.displayMetrics
+            val scale = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 19f, dm) / (19f * dm.density)
+            val wide = WidgetSummary.wide(width, height, scale)
+            val column = if (wide) (width - 21) / 2 else width
+            val pad = if (column < 142) 10 else 14
+            val inner = column - 2 * pad
+            val narrow = inner < 102 * scale
+            val rows = WidgetSummary.maxRows(height, scale)
+            val status = model.today
+            val views = RemoteViews(context.packageName, layoutFor(style))
+            fun show(id: Int, visible: Boolean) = views.setViewVisibility(id, if (visible) View.VISIBLE else View.GONE)
+            fun size(id: Int, sp: Int) = views.setTextViewTextSize(id, TypedValue.COMPLEX_UNIT_SP, sp.toFloat())
+            fun px(dp: Int) = (dp * dm.density).roundToInt()
+            // 高桌面网格留出更多上下边距，避免最后一行贴住圆角。
+            val vertical = ((height - (96 * scale).roundToInt()) / 4).coerceIn(8, 28)
+            views.setViewPadding(R.id.widget_root, px(pad), px(vertical), px(pad), px(vertical))
+            show(R.id.widget_today, wide)
+            show(R.id.widget_rule, wide)
+            val check = !wide && status.complete && !narrow
+            show(R.id.widget_check, check)
+            show(R.id.widget_today_check, wide && status.complete && inner >= 65 * scale + 23)
+            val statusInHeader = !wide || !status.complete
+            show(R.id.widget_status, statusInHeader && !status.pending)
+            show(R.id.widget_pending, status.pending)
+            views.setTextViewText(R.id.widget_status, status.status)
+            size(R.id.widget_pending, if (narrow) 10 else 11)
+            size(R.id.widget_status, if (narrow) 10 else 11)
+            val room = inner - (if (check) 17 else 0)
+            val shortYear = statusInHeader && room < (65 + status.status.length * 11) * scale
+            size(R.id.widget_year, if (narrow || room < 105 * scale) 12 else 13)
+            views.setTextViewText(R.id.widget_year, if (shortYear) model.year.toString() else "${model.year} · 累计")
+            if (wide) {
+                val icons = inner >= 80 * scale + 24
+                show(R.id.widget_am_icon, icons)
+                show(R.id.widget_pm_icon, icons)
+                val tight = inner - (if (icons) 24 else 0) < 93 * scale
+                size(R.id.widget_today_title, if (narrow) 14 else 15)
+                size(R.id.widget_next, if (narrow) 11 else 13)
+                size(R.id.widget_am_time, if (tight) 12 else 14)
+                size(R.id.widget_pm_time, if (tight) 12 else 14)
+                size(R.id.widget_am, if (tight) 14 else 15)
+                size(R.id.widget_pm, if (tight) 14 else 15)
+                views.setTextViewText(R.id.widget_am_time, status.morningTime)
+                views.setTextViewText(R.id.widget_pm_time, status.eveningTime)
+                views.setTextViewText(R.id.widget_am, status.morning)
+                views.setTextViewText(R.id.widget_pm, status.evening)
+                views.setTextViewText(R.id.widget_next, status.next)
+                views.setContentDescription(R.id.widget_today,
+                    "今日打卡，${status.morningTime} ${status.morning}，${status.eveningTime} ${status.evening}，${status.next}")
             }
+            views.setContentDescription(R.id.widget_header, "${model.rank.yearLabel}累计，今日${status.status}")
+            if (!preview) views.setOnClickPendingIntent(R.id.widget_root, open(context, model.year))
+            val unit = context.getString(R.string.widget_unit_day)
+            for (i in CITY_ROW_IDS.indices) {
+                val line = model.rank.topCities.getOrNull(i)?.takeIf { i < rows }
+                val row = CITY_ROW_IDS[i]
+                show(row, line != null)
+                show(CITY_GAP_IDS[i], line != null)
+                if (line == null) continue
+                val compact = narrow || (line.days.length >= 5 && column < 170)
+                size(CITY_NAME_IDS[i], if (compact || line.name.length > 3) 14 else 16)
+                size(CITY_DAYS_IDS[i], if (compact) 16 else if (wide) 18 else 20)
+                size(UNIT_IDS[i], if (compact) 10 else 12)
+                views.setTextViewText(CITY_NAME_IDS[i], line.name)
+                views.setTextViewText(CITY_DAYS_IDS[i], line.days)
+                views.setContentDescription(row, "${line.name} ${line.days} $unit")
+                if (!preview) views.setOnClickPendingIntent(row, open(context, model.year, line.key))
+            }
+            show(R.id.widget_empty, model.rank.topCities.isEmpty())
+            val empty = when {
+                status.pending -> "确认城市后计入天数"
+                model.rank.newYearEmpty -> context.getString(R.string.widget_empty_new_year, model.year)
+                else -> context.getString(R.string.widget_empty)
+            }
+            views.setTextViewText(R.id.widget_empty, empty)
+            return views
         }
     }
 }

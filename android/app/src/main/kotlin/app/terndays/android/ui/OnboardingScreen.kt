@@ -133,7 +133,7 @@ fun OnboardingScreen(onDone: () -> Unit) {
             Column(Modifier.padding(horizontal = 16.dp)) {
                 Bullet(
                     R.drawable.ic_pin, "需要「始终允许」定位权限",
-                    "仅在每天两个时间点各取一次位置，不持续追踪",
+                    "早晚各安排一次打卡，位置不可靠时会在原时段内重试",
                     done = Perms.backgroundLocation(context),
                 )
                 HorizontalDivider(color = Td.Divider, thickness = 1.dp)

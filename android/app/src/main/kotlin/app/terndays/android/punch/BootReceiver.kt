@@ -45,7 +45,6 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 runCatching {
                     TernDaysWidgetProvider.pushAllSync(context)
-                    TernDaysWidgetProvider.scheduleMidnightRefresh(context)
                 }
             } finally {
                 pending.finish()

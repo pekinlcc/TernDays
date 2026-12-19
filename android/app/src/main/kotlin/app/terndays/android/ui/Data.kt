@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
@@ -89,7 +91,7 @@ fun rememberYearData(year: Int, vararg keys: Any?): YearDataState {
         value = loadCatching { loadYearData(context, year) }
     }
     return YearDataState(
-        data = result?.getOrNull(),
+        data = result?.getOrNull()?.takeIf { it.stats.year == year },
         failed = result?.isFailure == true,
         retry = { attempt++ },
     )
@@ -133,10 +135,10 @@ fun rememberRangeData(range: Pair<LocalDate, LocalDate>?): YearDataState {
     val context = LocalContext.current
     var attempt by remember { mutableIntStateOf(0) }
     val dataVersion = DataBus.version.intValue
-    val result by produceState<Result<YearData>?>(null, range, dataVersion, attempt) {
-        value = null
-        val r = range ?: return@produceState
-        value = loadCatching { loadRangeData(context, r.first, r.second) }
+    var result by remember(range) { mutableStateOf<Result<YearData>?>(null) }
+    LaunchedEffect(range, dataVersion, attempt) {
+        val r = range ?: return@LaunchedEffect
+        result = loadCatching { loadRangeData(context, r.first, r.second) }
     }
     return YearDataState(result?.getOrNull(), result?.isFailure == true, retry = { attempt++ })
 }

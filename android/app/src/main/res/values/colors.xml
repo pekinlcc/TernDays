@@ -4,8 +4,11 @@
     <color name="td_window_bg">#F4F6F8</color>
     <!-- 小组件:实心底面 + 两级文字色 + 一处强调色(方案 A · 素面) -->
     <color name="widgetSurface">#FFFFFF</color>
-    <color name="widgetPrimary">#000000</color>
-    <color name="widgetSecondary">#6E6E73</color>
+    <color name="widgetPrimary">#1F2B38</color>
+    <color name="widgetSecondary">#5F6F7E</color>
+    <color name="widgetSun">#B46208</color>
+    <color name="widgetRule">#DDE6ED</color>
+    <color name="widgetBrandRule">#60FFFFFF</color>
     <color name="widgetAccent">#1F6289</color>
     <!-- 系统材质(近似):90% 不透明的中性底;底下透出任意壁纸,次级文字单独加深,保证 ≥4.5:1 -->
     <color name="widgetMaterialBase">#E6F5F7F9</color>

@@ -6,40 +6,37 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,26 +51,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.LifecycleResumeEffect
-import app.terndays.android.DataBus
-import app.terndays.android.Prefs
 import app.terndays.android.R
-import app.terndays.android.db.PunchDb
-import app.terndays.android.geo.Cities
 import app.terndays.android.migrate.MigrateImportSession
 import app.terndays.android.util.Perms
 import app.terndays.android.util.VendorKeepAlive
 import app.terndays.core.DayOverride
-import app.terndays.core.Fmt
 import app.terndays.core.OverrideScope
-import app.terndays.core.WidgetStyle
+import app.terndays.core.Regions
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.time.LocalDate
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.runtime.rememberCoroutineScope
-import app.terndays.core.Regions
 import kotlinx.coroutines.launch
 
 @Composable
@@ -127,16 +114,28 @@ fun SettingsScreen(
         ScreenHeader("设置", onBack)
         Spacer(Modifier.height(12.dp))
 
+        val checks = remember(tick) {
+            listOf(Perms.fineLocation(context), Perms.locationServicesEnabled(context), Perms.backgroundLocation(context),
+                Perms.notifications(context), Perms.exactAlarm(context), Perms.ignoringBatteryOptimizations(context))
+        }
+        val missing = checks.count { !it }
+        var expanded by rememberSaveable(missing) { mutableStateOf(missing > 0) }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
             if (load.failed) item { LoadErrorCard(load.retry) }
             item {
-                Text(
-                    "打卡保障 · 每一项都会影响后台自动打卡的成功率",
-                    fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Td.Muted,
-                    modifier = Modifier.padding(start = 2.dp),
-                )
+                TdCard(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("打卡保障", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink,
+                            modifier = Modifier.weight(1f))
+                        Text(if (missing == 0) "6 项已开启 · 自启动需自查" else "$missing 项需检查",
+                            fontSize = 12.sp, color = if (missing == 0) Td.Muted else Td.WarmDeep)
+                        Icon(painterResource(if (expanded) R.drawable.ic_chev_down else R.drawable.ic_chev_right),
+                            if (expanded) "收起" else "展开", Modifier.size(16.dp), tint = Td.Muted)
+                    }
+                }
             }
-            item {
+            if (expanded) item {
                 key(tick) {
                     TdCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(horizontal = 16.dp)) {
@@ -193,7 +192,7 @@ fun SettingsScreen(
                             }
                             HorizontalDivider(color = Td.Divider, thickness = 1.dp)
                             PermRow(
-                                "自启动 / 后台运行（${VendorKeepAlive.vendorLabel}）",
+                                "自启动 / 后台运行",
                                 "国产系统请在安全中心把 TernDays 加入自启动白名单",
                                 ok = null,
                             ) {
@@ -210,7 +209,7 @@ fun SettingsScreen(
                     modifier = Modifier.padding(start = 2.dp, top = 4.dp),
                 )
             }
-            item { WidgetStyleCard() }
+            item { WidgetStyleCard(tick) }
 
             item {
                 Text(
@@ -228,7 +227,11 @@ fun SettingsScreen(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text("补记", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Td.Ink)
                                 Text(
-                                    "单日或一段日子；$year 年还有 ${data?.stats?.unrecordedDates?.size ?: 0} 天没有任何记录",
+                                    when (val count = data?.stats?.unrecordedDates?.size) {
+                                        null -> "单日或一段日子"
+                                        0 -> "$year 年暂无漏记"
+                                        else -> "$year 年有 $count 天没有记录"
+                                    },
                                     fontSize = 12.sp, color = Td.Muted,
                                 )
                             }

@@ -5,14 +5,27 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import androidx.core.content.ContextCompat
 import app.terndays.android.punch.PunchReceiver
 import app.terndays.android.punch.PunchScheduler
+import app.terndays.android.widget.TernDaysWidgetProvider
 
 class TernDaysApp : Application() {
 
+    private var fontScale = 1f
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (fontScale != newConfig.fontScale) {
+            fontScale = newConfig.fontScale
+            TernDaysWidgetProvider.updateAll(this)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        fontScale = resources.configuration.fontScale
         createChannels()
         // 进程存活时可提前感知飞行模式关闭。进程被杀时还有系统网络回调和有限次闹钟。
         ContextCompat.registerReceiver(

@@ -86,7 +86,8 @@ class PunchService : Service() {
         lastStartId = startId
         try {
             ServiceCompat.startForeground(
-                this, NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+                this, NOTIF_ID, buildNotification(),
+                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0,
             )
         } catch (_: SecurityException) {
             // Android 14+ 定位权限被收回后,location 类型前台服务直接抛异常:
@@ -394,7 +395,6 @@ class PunchService : Service() {
                                 Reason.NO_FIX -> "未取得可靠位置"
                             }
                             recordAttempt(d.slot, "review", detail, retry)
-                            TernDaysWidgetProvider.updateAll(app)
                             if (retry == null) remindOnce(
                                 d.date, d.slot, "review", "${slotLabel(d.slot)}的城市待确认",
                                 "请打开首页确认城市，跨日后不会用新位置补记前一天。",
@@ -427,8 +427,6 @@ class PunchService : Service() {
                     }
                 }
                 if (saved) {
-                    TernDaysWidgetProvider.updateAll(app)
-                    DataBus.bump()
                     // 天数变了:看看有没有阈值接近 / 达到(同一窗口期只提醒一次)
                     runCatching { ThresholdAlerts.check(app) }
                 }
@@ -479,6 +477,7 @@ class PunchService : Service() {
                 Prefs.Attempt(System.currentTimeMillis(), slot?.name ?: "", result, detail, retryAtMs),
             )
             DataBus.bump()
+            TernDaysWidgetProvider.updateAll(applicationContext)
         }
     }
 
@@ -606,6 +605,8 @@ class PunchService : Service() {
                     context,
                     Prefs.Attempt(System.currentTimeMillis(), slot?.name ?: "", "blocked", "被系统拦下了", null),
                 )
+                DataBus.bump()
+                TernDaysWidgetProvider.updateAll(context)
                 context.getSystemService(NotificationManager::class.java).notify(
                     NOTIF_REMIND_ID,
                     remindNotification(

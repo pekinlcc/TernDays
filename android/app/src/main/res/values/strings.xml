@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TernDays</string>
-    <string name="widget_desc">今年 Top 3 城市及天数</string>
+    <string name="widget_desc">年度城市排行与今日打卡状态，拉宽可查看早晚记录</string>
+    <string name="widget_wide_label">TernDays · 今日与年度</string>
+    <string name="widget_wide_desc">左侧查看早晚打卡，右侧查看年度城市排行</string>
+    <string name="widget_pending">待确认</string>
+    <string name="widget_today">今日打卡</string>
+    <string name="widget_preview_status">已打卡</string>
+    <string name="widget_preview_next">明早 07:00</string>
+    <string name="widget_am">07:00</string>
+    <string name="widget_pm">17:00</string>
     <string name="widget_unit_day">天</string>
     <!-- 小组件选择器里的示例数据(不是真实记录) -->
-    <string name="widget_preview_year">今年</string>
+    <string name="widget_preview_year">今年 · 累计</string>
     <string name="widget_preview_city_1">北京</string>
     <string name="widget_preview_days_1">152</string>
     <string name="widget_preview_city_2">上海</string>

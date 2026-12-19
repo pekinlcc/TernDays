@@ -1,5 +1,6 @@
 package app.terndays.android.ui
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -9,6 +10,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavType
@@ -24,12 +27,19 @@ import app.terndays.android.punch.ThresholdAlerts
 import app.terndays.android.widget.TernDaysWidgetProvider
 
 class MainActivity : ComponentActivity() {
+    private val widget = mutableStateOf<Uri?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        widget.value = intent.data
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) widget.value = intent.data
         setContent {
             TernDaysTheme {
-                AppRoot()
+                AppRoot(widget.value) { widget.value = null }
             }
         }
     }
@@ -54,7 +64,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun AppRoot() {
+private fun AppRoot(widget: Uri?, consumed: () -> Unit) {
     val nav = rememberNavController()
     val context = androidx.compose.ui.platform.LocalContext.current
     val start = if (Prefs.onboardingDone(context)) "home" else "onboarding"
@@ -69,6 +79,7 @@ private fun AppRoot() {
             OnboardingScreen(
                 onDone = {
                     Prefs.setOnboardingDone(context)
+                    TernDaysWidgetProvider.updateAll(context)
                     PunchScheduler.scheduleNext(context)
                     PunchService.maybeBackfill(context, fromForeground = true)
                     nav.navigate("home") { popUpTo("onboarding") { inclusive = true } }
@@ -126,5 +137,14 @@ private fun AppRoot() {
     }
     // 更正 / 补记 / 备份等操作的轻提示与「撤销」,浮在所有页面之上
     UndoHost(Modifier.align(Alignment.BottomCenter))
+    }
+    LaunchedEffect(widget) {
+        if (widget == null) return@LaunchedEffect
+        consumed()
+        if (widget.scheme != "terndays" || widget.host != "widget" || !Prefs.onboardingDone(context)) return@LaunchedEffect
+        val year = widget.pathSegments.firstOrNull()?.toIntOrNull()?.takeIf { it in 1900..9999 } ?: return@LaunchedEffect
+        val key = widget.pathSegments.getOrNull(1)
+        nav.navigate("home") { popUpTo("home") { inclusive = true } }
+        if (!key.isNullOrBlank()) nav.navigate("city/${Uri.encode(key)}/$year")
     }
 }

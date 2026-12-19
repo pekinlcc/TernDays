@@ -1,21 +1,25 @@
 package app.terndays.android.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,6 +48,8 @@ fun CityCorrectDialog(
     existing: List<DayOverride> = emptyList(),
     /** 这一天有没有打卡:没有的话「恢复自动判定」= 变成无记录,要先确认 */
     hasPunches: Boolean = true,
+    initialScope: OverrideScope? = null,
+    crossCity: Boolean = false,
     onDismiss: () -> Unit,
     onPick: (String, String, OverrideScope) -> Unit,
     onRestoreAuto: (() -> Unit)?,
@@ -53,10 +59,24 @@ fun CityCorrectDialog(
     // 既变不回整天,也补不上另一半
     val showScopes = allowHalfScope || existing.any { it.scope != OverrideScope.FULL }
     // 已经改过半天的日子重新打开时停在那个半天上,否则一次重选就把另半天也吞掉了
-    var scope by remember {
+    var scope by rememberSaveable {
         mutableStateOf(
-            existing.firstOrNull { it.scope != OverrideScope.FULL }?.scope ?: OverrideScope.FULL,
+            initialScope ?: existing.firstOrNull { it.scope != OverrideScope.FULL }?.scope
+                ?: if (crossCity) OverrideScope.MORNING else OverrideScope.FULL,
         )
+    }
+    var wholeDay by rememberSaveable { mutableStateOf<Pair<String, String>?>(null) }
+    val pending = wholeDay
+    if (pending != null) {
+        ConfirmDialog(
+            title = "将两个时段都改为${pending.second}？",
+            text = "$currentCityName 将改为 ${pending.second} 1 天。",
+            confirm = "确认改整天",
+            danger = false,
+            onDismiss = { wholeDay = null },
+            onConfirm = { onPick(pending.first, pending.second, OverrideScope.FULL) },
+        )
+        return
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -76,22 +96,27 @@ fun CityCorrectDialog(
                 if (manualNow.isNotEmpty()) {
                     Text("已手动更正：$manualNow", fontSize = 12.sp, color = Td.WarmDeep, lineHeight = 18.sp)
                 }
+                val current = currentCityName?.takeIf { it.isNotBlank() }?.let { "当前为$it。" }.orEmpty()
                 val hint = when {
                     currentCityName.isNullOrBlank() && scope == OverrideScope.FULL -> "选择城市后，这一天按全天补记。"
-                    scope == OverrideScope.FULL -> "当前判定：$currentCityName。选正确的城市后，这一天将按所选城市记全天。"
-                    scope == OverrideScope.MORNING -> "只改上半天（早上那次）：下半天仍按打卡判定，跨城日可保留各半天。"
-                    else -> "只改下半天（傍晚那次）：上半天仍按打卡判定，跨城日可保留各半天。"
+                    scope == OverrideScope.FULL -> "${current}选择城市后，两个时段都会改到该城市。"
+                    scope == OverrideScope.MORNING -> "${current}下半天记录保留。"
+                    else -> "${current}上半天记录保留。"
                 }
                 Text(hint, fontSize = 12.sp, color = Td.Muted, lineHeight = 18.sp)
 
                 if (showScopes) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ScopeChip("整天", scope == OverrideScope.FULL) { scope = OverrideScope.FULL }
                         ScopeChip("只改上半天", scope == OverrideScope.MORNING) { scope = OverrideScope.MORNING }
                         ScopeChip("只改下半天", scope == OverrideScope.EVENING) { scope = OverrideScope.EVENING }
                     }
                 }
-                CityPicker(recentCities) { key, name -> onPick(key, name, if (showScopes) scope else OverrideScope.FULL) }
+                CityPicker(recentCities) { key, name ->
+                    val target = if (showScopes) scope else OverrideScope.FULL
+                    if (crossCity && target == OverrideScope.FULL) wholeDay = key to name
+                    else onPick(key, name, target)
+                }
                 if (confirmRestore && onRestoreAuto != null) {
                     Text(
                         "这一天没有打卡，恢复后将变为无记录。",

@@ -1,186 +1,104 @@
 #!/usr/bin/env python3
-"""
-生成 Android 小组件的 4 份布局:三种外观(素面 / 系统材质 / 品牌渐变)+ 选择器预览。
+"""Generate the launcher previews and the three resizable RemoteViews layouts."""
+from pathlib import Path
+import xml.etree.ElementTree as ET
 
-四份布局的层级必须完全一致,只换底面 drawable、文字配色(预览再填上示例文字)。
-手工维护四份几乎一样的 XML 迟早会漂移,所以一律由本脚本生成;CI 会重跑一遍并
-`git diff --exit-code`,手改生成物会被拦下。
-
-用法:python3 tools/gen_widget_layouts.py
-"""
-import os
-
-OUT = os.path.join(os.path.dirname(__file__), '..', 'android', 'app', 'src', 'main', 'res', 'layout')
-
-HEADER = '''<?xml version="1.0" encoding="utf-8"?>
-<!--
-  本文件由 tools/gen_widget_layouts.py 生成,请勿手改(CI 会检查)。
-  2×2 小组件 · {name}
-  年份眉题 + Top 3 城市三行等权重(城市名 15,长名自动缩到 12 / 天数 19 / 单位 11);行间与末尾的弹性间距平分余量。
-  {note}
--->
-'''
-
-ROOT_OPEN = '''<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-{root_id}    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:background="@drawable/{bg}"
-    android:padding="16dp">
-
-'''
-
-YEAR = '''    <TextView
-{year_id}        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:maxLines="1"
-        android:includeFontPadding="false"
-        android:fontFamily="sans-serif-medium"
-{year_text}        android:textSize="12sp"
-        android:textColor="@color/{year}" />
-
-'''
-
-EMPTY = '''    <TextView
-        android:id="@+id/widget_empty"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:includeFontPadding="false"
-        android:text="@string/widget_empty"
-        android:textSize="13sp"
-        android:textColor="@color/{secondary}"
-        android:visibility="gone" />
-
-'''
-
-GAP = '''    <FrameLayout
-{gap_id}        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:minHeight="{minh}dp"{vis} />
-
-'''
-
-ROW = '''    <LinearLayout
-{row_id}        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:baselineAligned="true"{row_vis}>
-        <TextView
-{city_id}            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="wrap_content"
-            android:maxLines="1"
-            android:ellipsize="end"
-            android:includeFontPadding="false"
-            android:fontFamily="sans-serif-medium"
-{city_text}            android:textSize="15sp"
-            android:autoSizeTextType="uniform"
-            android:autoSizeMinTextSize="12sp"
-            android:autoSizeMaxTextSize="15sp"
-            android:autoSizeStepGranularity="1sp"
-            android:textColor="@color/{primary}" />
-        <TextView
-{days_id}            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:maxLines="1"
-            android:includeFontPadding="false"
-            android:fontFamily="sans-serif-medium"
-            android:fontFeatureSettings="tnum"
-{days_text}            android:textSize="19sp"
-            android:textColor="@color/{primary}" />
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="2dp"
-            android:maxLines="1"
-            android:includeFontPadding="false"
-            android:text="@string/widget_unit_day"
-            android:textSize="11sp"
-            android:textColor="@color/{secondary}" />
-    </LinearLayout>
-
-'''
-
-TAIL = '''    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1" />
-</LinearLayout>
-'''
-
+OUT = Path(__file__).resolve().parents[1] / 'android/app/src/main/res/layout'
 STYLES = {
-    'widget_style_plain.xml': dict(
-        name='素面', bg='widget_bg_plain',
-        year='widgetAccent', primary='widgetPrimary', secondary='widgetSecondary',
-        note='底面:白 / #1C1C1E 实心;唯一品牌色在年份上。'),
-    'widget_style_material.xml': dict(
-        name='系统材质(Android 近似)', bg='widget_bg_material',
-        year='widgetAccent', primary='widgetPrimary', secondary='widgetMaterialSecondary',
-        note='底面:高不透明度中性色——小组件是静态快照,做不出实时模糊,这里是近似;次级文字加深以压住任意壁纸。'),
-    'widget_style_gradient.xml': dict(
-        name='品牌渐变', bg='widget_bg_gradient',
-        year='widgetOnBrandYear', primary='widgetOnBrand', secondary='widgetOnBrandFaint',
-        note='底面:品牌色竖向渐变,文字白色三级(深浅模式各一组色标)。'),
+    # primary, secondary, accent, sunrise, rule
+    "plain": ("Primary", "Secondary", "Accent", "Sun", "Rule"),
+    "material": ("Primary", "MaterialSecondary", "Accent", "Sun", "Rule"),
+    "gradient": ("OnBrand", "OnBrandFaint", "OnBrand", "OnBrand", "BrandRule"),
 }
 
-SAMPLE = [('widget_preview_city_1', 'widget_preview_days_1'),
-          ('widget_preview_city_2', 'widget_preview_days_2'),
-          ('widget_preview_city_3', 'widget_preview_days_3')]
+
+def view(parent, tag, width="match_parent", height="wrap_content", name=None, **attrs):
+    if name:
+        attrs["id"] = "@+id/widget_" + name
+    params = {"layout_width": width, "layout_height": height, **attrs}
+    return ET.SubElement(parent, tag, {"android:" + k: v for k, v in params.items() if v is not None})
 
 
-def ident(name, indent):
-    return f'{indent}android:id="@+id/{name}"\n'
+def color(key):
+    return "@color/widget" + key
 
 
-def text(res, indent):
-    return f'{indent}android:text="@string/{res}"\n'
+def label(parent, size, ink, name=None, sample=None, **attrs):
+    return view(parent, "TextView", name=name, textSize=f"{size}sp", textColor=color(ink),
+                maxLines="1", includeFontPadding="false", ellipsize="end",
+                text="@string/widget_" + sample if sample else None, **attrs)
 
 
-def build(style, preview=False):
-    s = HEADER.format(
-        name=style['name'] + (' · 选择器预览(示例数据)' if preview else ''),
-        note=('预览:与真实布局同一层级,填示例数据,供小组件选择器展示。' if preview else style['note']),
-    )
-    s += ROOT_OPEN.format(root_id='' if preview else ident('widget_root', '    '), bg=style['bg'])
-    s += YEAR.format(
-        year_id='' if preview else ident('widget_year', '        '),
-        year_text=text('widget_preview_year', '        ') if preview else '',
-        year=style['year'],
-    )
+def gap(parent, name=None, hidden=False):
+    view(parent, "FrameLayout", height="0dp", layout_weight="1", name=name,
+         visibility="gone" if hidden else None)
+
+
+def icon(parent, asset, ink, name=None, size="18dp", **attrs):
+    view(parent, "ImageView", size, size, name=name, src="@drawable/ic_" + asset,
+         tint=color(ink), importantForAccessibility="no", **attrs)
+
+
+def build(style, preview=False, wide=False):
+    ink, muted, accent, sun, rule = STYLES[style]
+    medium = "sans-serif-medium"
+    root = ET.Element("LinearLayout", {
+        "xmlns:android": "http://schemas.android.com/apk/res/android",
+        "android:id": "@+id/widget_root",
+        "android:layout_width": "match_parent",
+        "android:layout_height": "match_parent",
+        "android:orientation": "horizontal",
+        "android:baselineAligned": "false",
+        "android:background": "@drawable/widget_bg_" + style,
+        "android:padding": "14dp",
+    })
+    pane = dict(width="0dp", height="match_parent", layout_weight="1", orientation="vertical")
+    if wide or not preview:
+        left = view(root, "LinearLayout", name="today", **pane, visibility=None if wide else "gone")
+        header = view(left, "LinearLayout", orientation="horizontal", gravity="center_vertical")
+        label(header, 15, ink, "today_title", sample="today", fontFamily=medium, width="wrap_content")
+        icon(header, "check", accent, "today_check", layout_marginStart="5dp")
+        for slot, asset, tint, sample in (("am", "sun", sun, "1"), ("pm", "sunset", accent, "2")):
+            gap(left, slot + "_gap")
+            row = view(left, "LinearLayout", orientation="horizontal", gravity="center_vertical")
+            icon(row, asset, tint, slot + "_icon", size="20dp", layout_marginEnd="4dp")
+            label(row, 14, ink, slot + "_time", sample=slot, width="wrap_content", layout_marginEnd="6dp")
+            label(row, 15, ink, slot, "preview_city_" + sample if preview else None,
+                  width="0dp", layout_weight="1", fontFamily=medium)
+        gap(left, "next_gap")
+        label(left, 13, muted, "next", "preview_next" if preview else None)
+        view(root, "FrameLayout", "1dp", "match_parent", name="rule", background=color(rule),
+             layout_marginHorizontal="10dp", visibility=None if wide else "gone")
+    rank = view(root, "LinearLayout", name="rank", **pane)
+    header = view(rank, "LinearLayout", name="header", gravity="center_vertical", orientation="horizontal")
+    label(header, 13, "OnBrandYear" if style == "gradient" else muted, "year", "preview_year" if preview else None,
+          width="0dp", layout_weight="1", fontFamily=medium)
+    if not wide:
+        icon(header, "check", accent, "check", size="15dp", layout_marginEnd="2dp")
+        label(header, 11, accent, "status", "preview_status" if preview else None, width="wrap_content")
+        if not preview:
+            label(header, 11, sun, "pending", "pending", width="wrap_content", visibility="gone")
     if not preview:
-        s += EMPTY.format(secondary=style['secondary'])
-    for i in (1, 2, 3):
-        hidden = not preview and i > 1
-        s += GAP.format(
-            gap_id=ident(f'widget_gap_{i}', '        ') if (not preview and i > 1) else '',
-            minh=8 if i == 1 else 6,
-            vis='\n        android:visibility="gone"' if hidden else '',
-        )
-        city_res, days_res = SAMPLE[i - 1]
-        s += ROW.format(
-            row_id='' if preview else ident(f'widget_row_{i}', '        '),
-            row_vis='' if preview else '\n        android:visibility="gone"',
-            city_id='' if preview else ident(f'widget_city_{i}', '            '),
-            days_id='' if preview else ident(f'widget_days_{i}', '            '),
-            city_text=text(city_res, '            ') if preview else '',
-            days_text=text(days_res, '            ') if preview else '',
-            primary=style['primary'], secondary=style['secondary'],
-        )
-    s += TAIL
-    return s
+        view(rank, "TextView", name="empty", textSize="13sp", textColor=color(muted),
+             layout_marginTop="8dp", visibility="gone", maxLines="3", ellipsize="end")
+    for i in range(1, 4):
+        gap(rank, f"gap_{i}", hidden=not preview)
+        row = view(rank, "LinearLayout", name=f"row_{i}", orientation="horizontal",
+                   baselineAligned="true", visibility=None if preview else "gone")
+        label(row, 16, ink, f"city_{i}", f"preview_city_{i}" if preview else None,
+              width="0dp", layout_weight="1", fontFamily=medium)
+        label(row, 18 if wide else 20, accent, f"days_{i}", f"preview_days_{i}" if preview else None,
+              width="wrap_content", fontFamily=medium, fontFeatureSettings="tnum", layout_marginStart="4dp")
+        label(row, 12, muted, f"unit_{i}", "unit_day", width="wrap_content", layout_marginStart="2dp")
+    ET.indent(root, "    ")
+    xml = ET.tostring(root, encoding="unicode")
+    return ('<?xml version="1.0" encoding="utf-8"?>\n'
+            '<!-- Generated by tools/gen_widget_layouts.py -->\n' + xml + '\n')
 
 
-def main():
-    for fname, style in STYLES.items():
-        with open(os.path.join(OUT, fname), 'w', encoding='utf-8') as f:
-            f.write(build(style))
-    with open(os.path.join(OUT, 'widget_preview.xml'), 'w', encoding='utf-8') as f:
-        f.write(build(STYLES['widget_style_plain.xml'], preview=True))
-    print('generated 3 style layouts + widget_preview.xml')
-
-
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    for style in STYLES:
+        (OUT / f"widget_style_{style}.xml").write_text(build(style), encoding="utf-8")
+    for wide in (False, True):
+        suffix = "_wide" if wide else ""
+        (OUT / f"widget_preview{suffix}.xml").write_text(build("plain", True, wide), encoding="utf-8")
