@@ -19,10 +19,10 @@ import app.terndays.android.db.PunchDb
 import app.terndays.android.ui.MainActivity
 import app.terndays.android.util.Perms
 import app.terndays.core.DayCounting
+import app.terndays.core.PunchRules
+import app.terndays.core.Slot
 import app.terndays.core.WidgetStyle
 import app.terndays.core.WidgetSummary
-import java.time.LocalDate
-import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlin.math.roundToInt
 
@@ -58,11 +58,11 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onEnabled(context: Context) {
-        scheduleMidnightRefresh(context)
+        scheduleBoundaryRefresh(context)
     }
 
     override fun onDisabled(context: Context) {
-        scheduleMidnightRefresh(context)
+        scheduleBoundaryRefresh(context)
     }
 
     /** 用户拖拽改尺寸后按新高度决定显示几行。 */
@@ -94,17 +94,23 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
         )
 
         /**
-         * 排下一个零点的刷新。v0.9 起天数会随时间变化(进行中的今天先算 0.5,过了零点补满),
+         * 早间待补打时先在中午刷新，避免时段结束后还显示「点击补打」。之后照常排零点。
+         * v0.9 起天数会随时间变化(进行中的今天先算 0.5,过了零点补满),
          * 而刷新一直是纯打卡驱动的——不排这一次,凌晨到次日首次打卡之间小组件会一直少半天,
          * 元旦凌晨甚至还写着去年。用 10 分钟的窗口闹钟:setAndAllowWhileIdle 在 Android 8–11
          * 上可能被推迟好几个小时,窗口闹钟既准又不需要精确闹钟权限。
          */
-        fun scheduleMidnightRefresh(context: Context) {
+        private fun scheduleBoundaryRefresh(context: Context) {
             val app = context.applicationContext
             val manager = AppWidgetManager.getInstance(app)
             if (allIds(app, manager).isEmpty()) return cancelMidnightRefresh(app)
-            val at = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault())
-                .toInstant().toEpochMilli() + 5_000
+            val now = ZonedDateTime.now()
+            val last = Prefs.lastAttempt(app)
+            val morning = PunchRules.slotInWindow(now.toLocalTime()) == Slot.MORNING &&
+                last?.slot == Slot.MORNING.name && (last.result == "blocked" || last.result == "review")
+            val boundary = if (morning) now.with(PunchRules.MORNING_WINDOW_END)
+                else now.toLocalDate().plusDays(1).atStartOfDay(now.zone)
+            val at = boundary.toInstant().toEpochMilli() + 5_000
             runCatching {
                 app.getSystemService(AlarmManager::class.java)
                     .setWindow(AlarmManager.RTC, at, 10 * 60_000L, midnightIntent(app))
@@ -157,7 +163,7 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
                     }.onFailure { Log.w("TernDaysWidget", "组件刷新失败", it) }
                 }
             } finally {
-                scheduleMidnightRefresh(context)
+                scheduleBoundaryRefresh(context)
             }
         }
 
@@ -171,13 +177,17 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
             val stats = DayCounting.computeYearStats(now.year, date, punches, overrides,
                 now.hour, db.earliestRecordDate(), reviews)
             val attempt = Prefs.lastAttempt(context)
-            val retry = attempt?.takeIf { a ->
-                a.result == "review" && reviews.any { it.inWindow(now.toLocalDateTime()) && it.slot.name == a.slot }
-            }?.retryAtMs
-            val blocked = attempt?.result == "blocked" &&
-                java.time.Instant.ofEpochMilli(attempt.atMs).atZone(now.zone).toLocalDate() == date
-            val today = WidgetSummary.today(now, punches, overrides, reviews, Prefs.punchPaused(context), retry,
-                Prefs.onboardingDone(context), blocked || Perms.missing(context) != null)
+            val active = attempt?.activeReview(reviews, now)
+            val settingsHint = when (Perms.missing(context)) {
+                Perms.Missing.LOCATION_SERVICES -> "请开启定位服务"
+                Perms.Missing.LOCATION -> "请允许定位"
+                Perms.Missing.BACKGROUND -> "请始终允许定位"
+                null -> null
+            }
+            val today = WidgetSummary.today(now, punches, overrides, reviews, Prefs.punchPaused(context),
+                retryAtMs = attempt?.retryAtMs?.takeIf { active != null },
+                setup = Prefs.onboardingDone(context), settingsHint = settingsHint,
+                blockedSlot = active?.slot?.takeIf { attempt.result == "blocked" })
             return Snapshot(now.year, WidgetSummary.build(stats), today)
         }
 
@@ -223,6 +233,7 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
             val statusInHeader = !wide || !status.complete
             show(R.id.widget_status, statusInHeader && !status.pending)
             show(R.id.widget_pending, status.pending)
+            views.setTextViewText(R.id.widget_pending, status.status)
             views.setTextViewText(R.id.widget_status, status.status)
             size(R.id.widget_pending, if (narrow) 10 else 11)
             size(R.id.widget_status, if (narrow) 10 else 11)
@@ -231,12 +242,13 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
             size(R.id.widget_year, if (narrow || room < 105 * scale) 12 else 13)
             views.setTextViewText(R.id.widget_year, if (shortYear) model.year.toString() else "${model.year} · 累计")
             if (wide) {
-                val icons = inner >= 80 * scale + 24
+                val longest = maxOf(status.morning.length, status.evening.length)
+                val icons = inner >= (if (longest >= 4) 104 else 80) * scale + 24
                 show(R.id.widget_am_icon, icons)
                 show(R.id.widget_pm_icon, icons)
                 val tight = inner - (if (icons) 24 else 0) < 93 * scale
                 size(R.id.widget_today_title, if (narrow) 14 else 15)
-                size(R.id.widget_next, if (narrow) 11 else 13)
+                size(R.id.widget_hint, if (narrow) 11 else 13)
                 size(R.id.widget_am_time, if (tight) 12 else 14)
                 size(R.id.widget_pm_time, if (tight) 12 else 14)
                 size(R.id.widget_am, if (tight) 14 else 15)
@@ -245,9 +257,12 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
                 views.setTextViewText(R.id.widget_pm_time, status.eveningTime)
                 views.setTextViewText(R.id.widget_am, status.morning)
                 views.setTextViewText(R.id.widget_pm, status.evening)
-                views.setTextViewText(R.id.widget_next, status.next)
-                views.setContentDescription(R.id.widget_today,
-                    "今日打卡，${status.morningTime} ${status.morning}，${status.eveningTime} ${status.evening}，${status.next}")
+                show(R.id.widget_hint_gap, status.hint != null)
+                show(R.id.widget_hint, status.hint != null)
+                views.setTextViewText(R.id.widget_hint, status.hint.orEmpty())
+                views.setContentDescription(R.id.widget_today, listOfNotNull(
+                    "今日打卡", "${status.morningTime} ${status.morning}", "${status.eveningTime} ${status.evening}", status.hint,
+                ).joinToString("，"))
             }
             views.setContentDescription(R.id.widget_header, "${model.rank.yearLabel}累计，今日${status.status}")
             if (!preview) views.setOnClickPendingIntent(R.id.widget_root, open(context, model.year))

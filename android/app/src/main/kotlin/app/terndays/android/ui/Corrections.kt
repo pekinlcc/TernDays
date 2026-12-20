@@ -3,14 +3,17 @@ package app.terndays.android.ui
 import android.content.Context
 import app.terndays.android.DataBus
 import app.terndays.android.db.PunchDb
+import app.terndays.android.punch.PunchScheduler
 import app.terndays.android.widget.TernDaysWidgetProvider
 import app.terndays.core.DayOverride
+import app.terndays.core.PunchRules
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 /**
  * 更正 / 补记 / 恢复自动判定的唯一写库入口(此前首页、城市详情、设置页各写一遍,
@@ -61,7 +64,14 @@ object Corrections {
     private suspend fun <T> write(context: Context, block: (PunchDb) -> T): T {
         val app = context.applicationContext
         return withContext(NonCancellable) {
-            withContext(Dispatchers.IO) { block(PunchDb.get(app)) }.also { changed(app) }
+            withContext(Dispatchers.IO) io@{
+                val db = PunchDb.get(app)
+                val now = LocalDateTime.now()
+                if (PunchRules.slotInWindow(now.toLocalTime()) == null) return@io block(db)
+                fun active() = db.reviews().firstOrNull { it.inWindow(now) }
+                val before = active()
+                block(db).also { PunchScheduler.onReviewChanged(app, before, active()) }
+            }.also { changed(app) }
         }
     }
 
@@ -79,8 +89,7 @@ object Corrections {
         val app = context.applicationContext
         val undo: suspend () -> Unit = {
             withContext(NonCancellable) {
-                withContext(Dispatchers.IO) { PunchDb.get(app).replaceOverrides(dates, snapshot) }
-                changed(app)
+                write(app) { it.replaceOverrides(dates, snapshot) }
                 UndoCenter.show("已撤销")
             }
         }

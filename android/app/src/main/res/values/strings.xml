@@ -7,7 +7,6 @@
     <string name="widget_pending">待确认</string>
     <string name="widget_today">今日打卡</string>
     <string name="widget_preview_status">已打卡</string>
-    <string name="widget_preview_next">明早 07:00</string>
     <string name="widget_am">07:00</string>
     <string name="widget_pm">17:00</string>
     <string name="widget_unit_day">天</string>

@@ -5,6 +5,7 @@ import java.time.ZonedDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WidgetSummaryTest {
@@ -83,6 +84,20 @@ class WidgetSummaryTest {
     }
 
     @Test
+    fun `正常打卡时不重复显示下一次计划时间`() {
+        fun today(hour: Int, vararg punches: Punch) =
+            WidgetSummary.today(now.withHour(hour), punches.toList(), emptyList(), emptyList(), false)
+
+        assertNull(today(6).hint)
+        val early = today(10, am)
+        assertEquals("待打卡", early.evening)
+        assertNull(early.hint)
+        val finished = today(19, am, pm)
+        assertTrue(finished.complete)
+        assertNull(finished.hint)
+    }
+
+    @Test
     fun `半天纠正只替换对应城市，撤销恢复定位和实际补打时间`() {
         val punches = listOf(am, pm)
         val fix = DayOverride(date, "CN:杭州", "杭州", OverrideScope.EVENING)
@@ -94,7 +109,6 @@ class WidgetSummaryTest {
         val restored = WidgetSummary.today(now, punches, emptyList(), emptyList(), false)
         assertEquals("盐城", restored.evening)
         assertEquals("18:15", restored.eveningTime)
-        assertEquals("明早 07:00", restored.next)
         assertEquals("已打卡", restored.status)
         val full = WidgetSummary.today(now, punches, listOf(fix.copy(scope = OverrideScope.FULL)), emptyList(), false)
         assertEquals("杭州", full.morning)
@@ -111,13 +125,13 @@ class WidgetSummaryTest {
         assertTrue(state.pending)
         assertFalse(state.complete)
         assertEquals("待确认", state.evening)
-        assertEquals("18:15 重试", state.next)
-        assertEquals("请确认城市", today(now.plusHours(6)).next)
-        assertEquals("请确认城市", today(now.minusMinutes(5)).next)
+        assertEquals("18:15 重试", state.hint)
+        assertEquals("请确认城市", today(now.plusHours(6)).hint)
+        assertEquals("请确认城市", today(now.minusMinutes(5)).hint)
         val nextDay = WidgetSummary.today(now.plusHours(6), punches, emptyList(), listOf(review), false)
         assertFalse(nextDay.pending)
         assertEquals("待打卡", nextDay.status)
-        assertEquals("下次 07:00", nextDay.next)
+        assertNull(nextDay.hint)
     }
 
     @Test
@@ -126,7 +140,7 @@ class WidgetSummaryTest {
         val morning = review.copy(slot = Slot.MORNING)
         val state = WidgetSummary.today(at, emptyList(), emptyList(), listOf(morning), false,
             at.plusMinutes(2).toInstant().toEpochMilli())
-        assertEquals("请确认城市", state.next)
+        assertEquals("请确认城市", state.hint)
         assertEquals("待确认", state.morning)
         assertEquals("待打卡", state.evening)
     }
@@ -136,20 +150,53 @@ class WidgetSummaryTest {
         val paused = WidgetSummary.today(now, listOf(am), emptyList(), emptyList(), true)
         assertEquals("北京", paused.morning)
         assertEquals("已暂停", paused.evening)
-        assertEquals("已暂停", paused.next)
-        val blocked = WidgetSummary.today(now, listOf(am), emptyList(), emptyList(), false, needsAttention = true)
-        assertEquals("需处理", blocked.status)
-        assertEquals("请检查设置", blocked.next)
+        assertEquals("已暂停", paused.hint)
+        val missing = WidgetSummary.today(now, listOf(am), emptyList(), emptyList(), false, settingsHint = "请开启定位服务")
+        assertEquals("需处理", missing.status)
+        assertEquals("请开启定位服务", missing.hint)
         val fresh = WidgetSummary.today(now, emptyList(), emptyList(), emptyList(), false, setup = false)
         assertEquals("待设置", fresh.status)
         assertEquals("未开启", fresh.morning)
+        assertEquals("请打开应用", fresh.hint)
+    }
+
+    @Test
+    fun `后台受限区分权限缺失和真正的待确认`() {
+        fun state(paused: Boolean = false, missing: String? = null, delay: Long? = 10) =
+            WidgetSummary.today(now, listOf(am), emptyList(), listOf(review), paused,
+                delay?.let { now.plusMinutes(it).toInstant().toEpochMilli() },
+                settingsHint = missing, blockedSlot = Slot.EVENING)
+        assertEquals("后台受限", state().status)
+        assertEquals("北京", state().morning)
+        assertEquals("点击补打", state().evening)
+        assertEquals("18:10 重试", state().hint)
+        assertNull(state(delay = null).hint)
+        assertNull(state(delay = -1).hint)
+        assertEquals("请始终允许定位", state(missing = "请始终允许定位").hint)
+        assertEquals("已暂停", state(paused = true).status)
+        assertEquals("已暂停", state(paused = true).hint)
+    }
+
+    @Test
+    fun `早间过期及手动确认或补打后不再引导补打`() {
+        val morning = review.copy(slot = Slot.MORNING)
+        val expired = WidgetSummary.today(now, emptyList(), emptyList(), listOf(morning), false, blockedSlot = Slot.MORNING)
+        assertEquals("待确认", expired.status)
+        assertEquals("请确认城市", expired.hint)
+        val edit = DayOverride(date, "CN:杭州", "杭州", OverrideScope.EVENING)
+        for (manual in listOf(true, false)) {
+            val state = WidgetSummary.today(now, if (manual) listOf(am) else listOf(am, pm),
+                if (manual) listOf(edit) else emptyList(), listOf(review), false,
+                now.plusMinutes(2).toInstant().toEpochMilli(), blockedSlot = Slot.EVENING)
+            assertEquals("已打卡", state.status)
+            assertFalse(state.pending)
+            assertNull(state.hint)
+            assertEquals(if (manual) "杭州" else "盐城", state.evening)
+        }
     }
 
     @Test
     fun `首次定位可以展示城市但不算两次正常打卡`() {
-        val early = WidgetSummary.today(now.withHour(10), listOf(am), emptyList(), emptyList(), false)
-        assertEquals("下次 17:00", early.next)
-        assertEquals("待打卡", early.evening)
         val state = WidgetSummary.today(now, listOf(am, pm.copy(slot = Slot.EXTRA)), emptyList(), emptyList(), false)
         assertEquals("盐城", state.evening)
         assertEquals("含首点", state.status)

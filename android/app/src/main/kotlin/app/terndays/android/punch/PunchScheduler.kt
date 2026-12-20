@@ -1,6 +1,7 @@
 package app.terndays.android.punch
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -11,10 +12,11 @@ import android.os.Build
 import android.provider.Settings
 import app.terndays.android.Prefs
 import app.terndays.android.util.Intents
-import app.terndays.core.PunchRules
+import app.terndays.android.util.Perms
 import app.terndays.core.PendingPunch
-import app.terndays.core.TravelRules
+import app.terndays.core.PunchRules
 import app.terndays.core.Slot
+import app.terndays.core.TravelRules
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -30,10 +32,14 @@ object PunchScheduler {
     const val EXTRA_SLOT = "slot"
     const val EXTRA_RETRY = "retry"
     const val EXTRA_DATE = "date"
+    const val EXTRA_ATTEMPT_MS = "attempt_ms"
     const val ACTION_NETWORK = "app.terndays.action.PUNCH_NETWORK"
     private const val REQUEST_CODE = 1001
     private const val REQUEST_CODE_RETRY = 1002
     private const val REQUEST_CODE_NETWORK = 1003
+
+    fun attemptMs(intent: Intent?): Long? =
+        if (intent?.hasExtra(EXTRA_ATTEMPT_MS) == true) intent.getLongExtra(EXTRA_ATTEMPT_MS, 0L) else null
 
     fun scheduleNext(context: Context) {
         // 暂停自动打卡时不排闹钟,并撤掉已经排上的(开机 / 时区变化 / 回到应用都会走到这里)
@@ -64,13 +70,34 @@ object PunchScheduler {
         if (Prefs.punchPaused(context)) return null
         val zone = ZoneId.systemDefault()
         val now = LocalDateTime.now(zone)
-        val at = (if (recovery) TravelRules.recoveryTime(review, now, System.currentTimeMillis())
-            else TravelRules.nextRetry(review, now)) ?: return null
+        if (!review.inWindow(now)) return null
+        val at = if (recovery) TravelRules.recoveryTime(review, now, System.currentTimeMillis())
+            else TravelRules.nextRetry(review, now)
+        if (at == null) {
+            // 前台提前尝试也可能用尽次数，此时上轮的闹钟可能还没响。
+            if (!recovery) cancelRetry(context)
+            return null
+        }
         val ms = at.atZone(zone).toInstant().toEpochMilli()
         return runCatching {
             setWakeAlarm(context, ms, retryIntent(context, review))
             ms
         }.getOrNull()
+    }
+
+    /** 手动确认当前时段后立即撤销提醒，撤销更正时按原来的尝试次数恢复。 */
+    fun onReviewChanged(context: Context, before: PendingPunch?, after: PendingPunch?) {
+        if (before == after) return
+        val last = Prefs.lastAttempt(context)
+        if (before != null) {
+            cancelRetry(context)
+            context.getSystemService(NotificationManager::class.java).cancel(PunchService.NOTIF_REMIND_ID)
+        }
+        val at = after?.takeIf { Perms.missing(context) == null }?.let { scheduleRetry(context, it) }
+        val review = after ?: before ?: return
+        if (last != null && last.activeReview(listOf(review), ZonedDateTime.now()) != null) {
+            Prefs.setLastAttempt(context, last.copy(retryAtMs = at))
+        }
     }
 
     /** 只在待确认且离线时等网络恢复。使用系统回调，无需常驻服务或实际联网。 */
@@ -141,6 +168,7 @@ object PunchScheduler {
             .setAction(ACTION_RETRY)
             .putExtra(EXTRA_SLOT, review?.slot?.name)
             .putExtra(EXTRA_DATE, review?.date?.toString())
+            .putExtra(EXTRA_ATTEMPT_MS, review?.lastAttemptMs ?: 0L)
             .putExtra(EXTRA_RETRY, true)
         // 同一个 requestCode + FLAG_UPDATE_CURRENT:任何时刻最多只有一个重试在排队
         return PendingIntent.getBroadcast(

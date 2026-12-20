@@ -77,6 +77,59 @@ class TravelRulesTest {
     }
 
     @Test
+    fun blockedStartBacksOffWithinOriginalSlotOnly() {
+        val start = day.atTime(7, 0).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+        var at = start
+        var last: PendingPunch? = null
+        for ((index, minutes) in listOf(10L, 30L, 60L, 120L).withIndex()) {
+            val p = requireNotNull(TravelRules.blockedAttempt(day.toString(), Slot.MORNING, last, at))
+            assertEquals(index + 1, p.attempts)
+            assertEquals(Reason.NO_FIX, p.reason)
+            assertNull(p.cityKey)
+            val next = TravelRules.nextRetry(p, at.toLocalDateTime())
+            at = at.plusMinutes(minutes)
+            assertEquals(at.toLocalDateTime(), next)
+            last = p
+        }
+        val exhausted = requireNotNull(TravelRules.blockedAttempt(day.toString(), Slot.MORNING, last, at))
+        assertNull(TravelRules.nextRetry(exhausted, at.toLocalDateTime()))
+        assertNull(TravelRules.blockedAttempt(day.toString(), Slot.MORNING, last, start.withHour(12)))
+        assertNull(TravelRules.blockedAttempt(day.toString(), Slot.EXTRA, null, start))
+        assertNull(TravelRules.blockedAttempt(day.toString(), Slot.EVENING, null, start))
+        assertNull(TravelRules.blockedAttempt(day.toString(), Slot.MORNING, null, start.plusDays(1)))
+        assertNull(TravelRules.blockedAttempt(null, Slot.MORNING, null, start))
+    }
+
+    @Test
+    fun blockedTravelRetryKeepsEvidenceAndRequiresNewFix() {
+        val now = day.atTime(17, 10).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+        val ms = now.toInstant().toEpochMilli()
+        val cached = waiting.copy(reason = Reason.CACHE, cityName = "广州", cityKey = "CN:广州")
+        for (old in listOf(waiting, cached)) {
+            val result = TravelRules.blockedAttempt(day.toString(), old.slot, old, now)
+            assertEquals(old.copy(attempts = 2, lastAttemptMs = ms), result)
+            assertEquals(old.reason, TravelRules.reviewReason(ground, false, false, result, ms + 100, false))
+            assertNull(TravelRules.reviewReason(ground, false, false, result, ms + 16_000, false))
+        }
+        assertNull(TravelRules.blockedAttempt(day.toString(), Slot.EVENING, waiting.copy(date = day.minusDays(1)), now))
+    }
+
+    @Test
+    fun staleRetryCannotConsumeAnotherAttempt() {
+        val now = day.atTime(17, 10)
+        fun accept(p: PendingPunch?, slot: Slot = Slot.EVENING, stamp: Long? = waiting.lastAttemptMs) =
+            TravelRules.acceptsRetry(p, day.toString(), slot, stamp, now)
+        assertTrue(accept(waiting))
+        assertTrue(accept(waiting, stamp = null))
+        assertFalse(accept(null))
+        assertFalse(accept(waiting, Slot.MORNING))
+        assertFalse(accept(waiting.copy(lastAttemptMs = waiting.lastAttemptMs + 1)))
+        assertFalse(accept(waiting.copy(attempts = 6)))
+        assertFalse(TravelRules.acceptsRetry(waiting, null, waiting.slot, null, now))
+        assertFalse(TravelRules.acceptsRetry(waiting, day.toString(), waiting.slot, null, now.plusDays(1)))
+    }
+
+    @Test
     fun longFlightHasOneRecoveryAfterLastTimer() {
         val late = day.atTime(22, 45)
         val longFlight = waiting.copy(attempts = 5)

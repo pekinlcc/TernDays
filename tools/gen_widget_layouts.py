@@ -65,8 +65,9 @@ def build(style, preview=False, wide=False):
             label(row, 14, ink, slot + "_time", sample=slot, width="wrap_content", layout_marginEnd="6dp")
             label(row, 15, ink, slot, "preview_city_" + sample if preview else None,
                   width="0dp", layout_weight="1", fontFamily=medium)
-        gap(left, "next_gap")
-        label(left, 13, muted, "next", "preview_next" if preview else None)
+        if not preview:
+            gap(left, "hint_gap", hidden=True)
+            label(left, 13, muted, "hint", visibility="gone")
         view(root, "FrameLayout", "1dp", "match_parent", name="rule", background=color(rule),
              layout_marginHorizontal="10dp", visibility=None if wide else "gone")
     rank = view(root, "LinearLayout", name="rank", **pane)

@@ -3,6 +3,7 @@ package app.terndays.core
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZonedDateTime
 
 /** 待确认信息与打卡分开保存，不生成虚构坐标，也不占正式打卡的唯一键。 */
 data class PendingPunch(
@@ -37,6 +38,22 @@ object TravelRules {
 
     // 四轮定时重试用完后，长航班落地仍有一次恢复事件触发的机会。
     fun canRetry(p: PendingPunch) = p.attempts in 1..(retryMinutes.size + 1)
+
+    /** 重试只属于排它的那次尝试。旧版闹钟没有时间戳，仍须匹配日期、时段和未确认记录。 */
+    fun acceptsRetry(
+        previous: PendingPunch?, date: String?, slot: Slot?, attemptMs: Long?, now: LocalDateTime,
+    ): Boolean = previous != null && previous.date.toString() == date && previous.slot == slot &&
+        previous.inWindow(now) && canRetry(previous) && (attemptMs == null || attemptMs == previous.lastAttemptMs)
+
+    /** 启动被拒时没有新定位。保留之前的航班证据和候选城市，拦截状态只属于当前设备。 */
+    fun blockedAttempt(date: String?, slot: Slot?, previous: PendingPunch?, now: ZonedDateTime): PendingPunch? {
+        if (slot == null || date != now.toLocalDate().toString() ||
+            slot != PunchRules.slotInWindow(now.toLocalTime())) return null
+        val ms = now.toInstant().toEpochMilli()
+        if (previous == null) return PendingPunch(now.toLocalDate(), slot, Reason.NO_FIX, 1, ms)
+        if (!previous.inWindow(now.toLocalDateTime())) return null
+        return previous.copy(attempts = previous.attempts + 1, lastAttemptMs = ms)
+    }
 
     /** 优先使用开机后的时钟。部分定位源把纪元时间写进了开机时间字段，仅这种情况退回定位时间。 */
     fun ageMs(nowNanos: Long, fixNanos: Long, nowMs: Long, fixMs: Long): Long {

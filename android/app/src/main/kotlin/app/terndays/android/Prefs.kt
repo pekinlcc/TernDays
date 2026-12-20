@@ -1,7 +1,10 @@
 package app.terndays.android
 
 import android.content.Context
+import app.terndays.core.PendingPunch
 import app.terndays.core.WidgetStyle
+import java.time.Instant
+import java.time.ZonedDateTime
 
 object Prefs {
     private fun sp(context: Context) = context.getSharedPreferences("terndays", Context.MODE_PRIVATE)
@@ -45,9 +48,16 @@ object Prefs {
 
     /**
      * 最近一次打卡尝试:今日卡片显示「最近一次尝试 07:02 · 早点 · 已记录 深圳」。
-     * result:ok / no_fix / location_off / permission / needs_always / paused
+     * result:ok / review / blocked / no_fix / location_off / permission / needs_always / paused
      */
-    data class Attempt(val atMs: Long, val slot: String, val result: String, val detail: String, val retryAtMs: Long?)
+    data class Attempt(val atMs: Long, val slot: String, val result: String, val detail: String, val retryAtMs: Long?) {
+        /** 旧的提醒不能盖住手动确认、已补打或另一个时段。 */
+        fun activeReview(reviews: List<PendingPunch>, now: ZonedDateTime): PendingPunch? {
+            if (result != "review" && result != "blocked") return null
+            if (Instant.ofEpochMilli(atMs).atZone(now.zone).toLocalDate() != now.toLocalDate()) return null
+            return reviews.firstOrNull { it.slot.name == slot && it.inWindow(now.toLocalDateTime()) }
+        }
+    }
 
     fun lastAttempt(context: Context): Attempt? {
         val raw = sp(context).getString("last_attempt", null) ?: return null

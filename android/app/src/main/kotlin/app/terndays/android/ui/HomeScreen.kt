@@ -575,6 +575,10 @@ private fun TodayCard(
     val today = LocalDate.now()
     val context = LocalContext.current
     val reviews = data?.reviews.orEmpty().filter { it.date == today }
+    val activeReview = attempt?.activeReview(reviews, ZonedDateTime.now())?.takeUnless { paused }
+    val canRetry = activeReview != null && Perms.missing(context) == null
+    val blocked = activeReview?.takeIf { canRetry && attempt.result == "blocked" }
+    val retry = attempt?.retryAtMs?.takeIf { canRetry && it > System.currentTimeMillis() }
     val punches = data?.punches?.filter { it.localDate == today } ?: emptyList()
     val extra = punches.firstOrNull { it.slot == Slot.EXTRA }
     val (morning, evening) = DayCounting.halfSamples(
@@ -598,12 +602,12 @@ private fun TodayCard(
             val pending = PunchRules.pendingSlots(LocalTime.now().hour)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 PunchCell(R.drawable.ic_sun, Td.Sunrise, "07:00", morning, Slot.MORNING in pending,
-                    Modifier.weight(1f), reviews.find { it.slot == Slot.MORNING }, paused) {
+                    Modifier.weight(1f), reviews.find { it.slot == Slot.MORNING }, paused, blocked?.slot == Slot.MORNING) {
                     onCorrect(OverrideScope.MORNING)
                 }
                 Box(Modifier.width(1.dp).height(48.dp).background(Td.Border))
                 PunchCell(R.drawable.ic_sunset, Td.Muted, "17:00", evening, Slot.EVENING in pending,
-                    Modifier.weight(1f).padding(start = 20.dp), reviews.find { it.slot == Slot.EVENING }, paused) {
+                    Modifier.weight(1f).padding(start = 20.dp), reviews.find { it.slot == Slot.EVENING }, paused, blocked?.slot == Slot.EVENING) {
                     onCorrect(OverrideScope.EVENING)
                 }
             }
@@ -611,18 +615,19 @@ private fun TodayCard(
                 val active = r.inWindow(LocalDateTime.now()) && !paused
                 val detail = when {
                     !active -> "这个时段尚未计入统计，请确认停留城市。"
+                    r == blocked -> "系统拦截了后台定位。现在可以补打，也可以直接确认城市。"
                     r.reason == TravelRules.Reason.FLIGHT -> "疑似在途中，落地后可重新定位。"
                     r.reason == TravelRules.Reason.CACHE -> "仅有较早的位置，暂不计入统计。"
                     else -> "没有可靠的位置，暂不计入统计。"
                 }
                 val actions = buildList<Pair<String, () -> Unit>> {
-                    if (active) add("重新定位" to {
+                    if (active) add((if (r == blocked) "立即补打" else "重新定位") to {
                         PunchService.start(context, r.slot, fromForeground = true, date = r.date.toString())
                         UndoCenter.show("正在重新定位…")
                     })
                     add("确认城市" to { onReview(r) })
                 }
-                NoticeCard("${r.halfLabel()}待确认", detail, true, actions)
+                NoticeCard(if (r == blocked) "${r.halfLabel()}后台打卡受限" else "${r.halfLabel()}待确认", detail, true, actions)
             }
             if (extra != null) {
                 Text(
@@ -638,10 +643,7 @@ private fun TodayCard(
                     fontSize = 11.sp, color = Td.Faint,
                 )
             }
-            val retry = attempt?.takeIf { a ->
-                !paused && a.result == "review" && reviews.any { it.slot.name == a.slot && it.inWindow(LocalDateTime.now()) }
-            }?.retryAtMs?.takeIf { it > System.currentTimeMillis() }
-            AttemptLine(attempt?.takeUnless { it.result == "review" }, paused, retry)
+            AttemptLine(attempt?.takeUnless { it.result == "review" || it.result == "blocked" }, paused, retry)
         }
     }
 }
@@ -675,7 +677,7 @@ private fun AttemptLine(attempt: Prefs.Attempt?, paused: Boolean, retry: Long?) 
     val next = if (paused) {
         "自动打卡已暂停"
     } else if (retry != null) {
-        "预计 ${hm(retry)} 再试，恢复网络后可提前补打"
+        "预计 ${hm(retry)} 自动重试"
     } else {
         val n = PunchRules.nextPunchTime(ZonedDateTime.now())
         (if (n.toLocalDate() == LocalDate.now()) "下次打卡   " else "下次打卡   明早 ") + "%02d:%02d".format(n.hour, n.minute)
@@ -696,6 +698,7 @@ private fun PunchCell(
     modifier: Modifier,
     review: PendingPunch?,
     paused: Boolean,
+    blocked: Boolean,
     onCorrect: () -> Unit,
 ) {
     val punch = sample?.punch
@@ -708,6 +711,7 @@ private fun PunchCell(
             Icon(painterResource(iconRes), null, Modifier.size(26.dp), tint = iconTint)
             Spacer(Modifier.width(10.dp))
             when {
+                blocked -> Text("待补打", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Td.WarmDeep)
                 review != null -> Text(review.cityName ?: if (review.reason == TravelRules.Reason.FLIGHT) "疑似在途" else "待确认",
                     fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Td.WarmDeep)
                 sample != null -> {
@@ -723,6 +727,7 @@ private fun PunchCell(
         val marks = when {
             review != null -> when {
                 paused || !review.inWindow(LocalDateTime.now()) -> "待手动确认"
+                blocked -> "后台受限"
                 review.reason == TravelRules.Reason.FLIGHT -> "等待落地"
                 review.reason == TravelRules.Reason.CACHE -> "缓存 · 待确认"
                 else -> "待重新定位"

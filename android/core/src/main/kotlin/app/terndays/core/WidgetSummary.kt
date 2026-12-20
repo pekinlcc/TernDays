@@ -15,7 +15,7 @@ object WidgetSummary {
         val evening: String,
         val morningTime: String,
         val eveningTime: String,
-        val next: String,
+        val hint: String?,
         val complete: Boolean,
         val pending: Boolean,
     )
@@ -25,7 +25,7 @@ object WidgetSummary {
     fun today(
         now: ZonedDateTime, punches: List<Punch>, overrides: List<DayOverride>,
         reviews: List<PendingPunch>, paused: Boolean, retryAtMs: Long? = null,
-        setup: Boolean = true, needsAttention: Boolean = false,
+        setup: Boolean = true, settingsHint: String? = null, blockedSlot: Slot? = null,
     ): Today {
         val date = now.toLocalDate()
         fun sample(slot: Slot) = punches.firstOrNull { it.localDate == date && it.slot == slot }
@@ -33,8 +33,16 @@ object WidgetSummary {
             sample(Slot.MORNING), sample(Slot.EVENING), sample(Slot.EXTRA),
             overrides.filter { it.localDate == date },
         )
-        val awaiting = reviews.filter { it.date == date }
+        val awaiting = reviews.filter { review ->
+            review.date == date && sample(review.slot) == null &&
+                overrides.none { it.localDate == date && (it.scope == OverrideScope.FULL || it.scope == review.scope) }
+        }
+        val blocked = blockedSlot?.takeIf { slot ->
+            setup && !paused && settingsHint == null &&
+                awaiting.any { it.slot == slot && it.inWindow(now.toLocalDateTime()) }
+        }
         fun label(slot: Slot, value: DayCounting.HalfSample?): String = when {
+            slot == blocked -> "点击补打"
             awaiting.any { it.slot == slot } -> "待确认"
             value != null -> value.cityName
             !setup -> "未开启"
@@ -50,10 +58,11 @@ object WidgetSummary {
         val complete = am != null && pm != null && !firstPoint
         val status = when {
             !setup -> "待设置"
-            awaiting.isNotEmpty() -> "待确认"
             paused -> "已暂停"
+            settingsHint != null && (!complete || awaiting.isNotEmpty()) -> "需处理"
+            blocked != null -> "后台受限"
+            awaiting.isNotEmpty() -> "待确认"
             complete -> "已打卡"
-            needsAttention -> "需处理"
             firstPoint -> "含首点"
             am != null -> "已记早间"
             pm != null -> "已记晚间"
@@ -62,19 +71,19 @@ object WidgetSummary {
         }
         val retry = retryAtMs?.takeIf { it > now.toInstant().toEpochMilli() }
             ?.let { java.time.Instant.ofEpochMilli(it).atZone(now.zone) }
-        val target = PunchRules.nextPunchTime(now)
-        val next = when {
+        // 宽版只在需要关注时补充提示。正常时只展示早晚两条记录。
+        val hint = when {
             !setup -> "请打开应用"
             paused -> "已暂停"
+            settingsHint != null && (!complete || awaiting.isNotEmpty()) -> settingsHint
             retry != null && awaiting.any { it.inWindow(now.toLocalDateTime()) && it.inWindow(retry.toLocalDateTime()) } ->
                 "${clock.format(retry)} 重试"
+            blocked != null -> null
             awaiting.isNotEmpty() -> "请确认城市"
-            needsAttention && !complete -> "请检查设置"
-            target.toLocalDate() > date -> "明早 07:00"
-            else -> "下次 ${clock.format(target)}"
+            else -> null
         }
         return Today(status, label(Slot.MORNING, am), label(Slot.EVENING, pm),
-            time(Slot.MORNING, am, "07:00"), time(Slot.EVENING, pm, "17:00"), next,
+            time(Slot.MORNING, am, "07:00"), time(Slot.EVENING, pm, "17:00"), hint,
             complete && setup && !paused && awaiting.isEmpty(), awaiting.isNotEmpty())
     }
 
