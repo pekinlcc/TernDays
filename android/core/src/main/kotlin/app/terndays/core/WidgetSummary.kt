@@ -18,8 +18,12 @@ object WidgetSummary {
         val hint: String?,
         val complete: Boolean,
         val pending: Boolean,
-    )
+    ) {
+        val morningWaiting get() = morning == WAITING
+        val eveningWaiting get() = evening == WAITING
+    }
 
+    private const val WAITING = "待打卡"
     private val clock = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
     fun today(
@@ -41,14 +45,15 @@ object WidgetSummary {
             setup && !paused && settingsHint == null &&
                 awaiting.any { it.slot == slot && it.inWindow(now.toLocalDateTime()) }
         }
+        val pendingSlots = PunchRules.pendingSlots(now.hour)
         fun label(slot: Slot, value: DayCounting.HalfSample?): String = when {
             slot == blocked -> "点击补打"
             awaiting.any { it.slot == slot } -> "待确认"
             value != null -> value.cityName
             !setup -> "未开启"
             paused -> "已暂停"
-            slot !in PunchRules.pendingSlots(now.hour) -> "未记录"
-            else -> "待打卡"
+            slot !in pendingSlots -> "未记录"
+            else -> WAITING
         }
         fun time(slot: Slot, value: DayCounting.HalfSample?, target: String): String {
             if (value == null || value.manual || awaiting.any { it.slot == slot }) return target
@@ -67,7 +72,7 @@ object WidgetSummary {
             am != null -> "已记早间"
             pm != null -> "已记晚间"
             now.hour >= 12 -> "早间漏记"
-            else -> "待打卡"
+            else -> WAITING
         }
         val retry = retryAtMs?.takeIf { it > now.toInstant().toEpochMilli() }
             ?.let { java.time.Instant.ofEpochMilli(it).atZone(now.zone) }
@@ -85,6 +90,14 @@ object WidgetSummary {
         return Today(status, label(Slot.MORNING, am), label(Slot.EVENING, pm),
             time(Slot.MORNING, am, "07:00"), time(Slot.EVENING, pm, "17:00"), hint,
             complete && setup && !paused && awaiting.isEmpty(), awaiting.isNotEmpty())
+    }
+
+    /** 宽版标题下的早晚记录作为一组居中。行间距取可用留白的三分之一，最多 16dp。 */
+    fun punchGap(contentHeightDp: Int, scale: Float, hasHint: Boolean): Int {
+        val title = 20 * scale
+        val row = maxOf(20f, 20 * scale) // 日出、日落图标固定 20dp
+        val hint = if (hasHint) 17 * scale else 0f
+        return ((contentHeightDp - title - 2 * row - hint) / 3).toInt().coerceIn(0, 16)
     }
 
     /** 极窄或大字号时优先保证城市与天数完整，退回单列。 */

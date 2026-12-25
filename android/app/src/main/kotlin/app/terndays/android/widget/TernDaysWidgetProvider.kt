@@ -257,7 +257,16 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
                 views.setTextViewText(R.id.widget_pm_time, status.eveningTime)
                 views.setTextViewText(R.id.widget_am, status.morning)
                 views.setTextViewText(R.id.widget_pm, status.evening)
-                show(R.id.widget_hint_gap, status.hint != null)
+                val muted = when (style) {
+                    WidgetStyle.PLAIN -> R.color.widgetSecondary
+                    WidgetStyle.MATERIAL -> R.color.widgetMaterialSecondary
+                    WidgetStyle.GRADIENT -> R.color.widgetOnBrandFaint
+                }
+                val ink = if (style == WidgetStyle.GRADIENT) R.color.widgetOnBrand else R.color.widgetPrimary
+                views.setTextColor(R.id.widget_am, context.getColor(if (status.morningWaiting) muted else ink))
+                views.setTextColor(R.id.widget_pm, context.getColor(if (status.eveningWaiting) muted else ink))
+                val gap = WidgetSummary.punchGap(height - 2 * vertical, scale, status.hint != null)
+                views.setViewPadding(R.id.widget_punch_gap, 0, px(gap), 0, 0)
                 show(R.id.widget_hint, status.hint != null)
                 views.setTextViewText(R.id.widget_hint, status.hint.orEmpty())
                 views.setContentDescription(R.id.widget_today, listOfNotNull(

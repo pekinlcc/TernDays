@@ -369,6 +369,7 @@ internal fun DataCard() {
                 scope.launch {
                     withContext(Dispatchers.IO) { PunchDb.get(app).clearAll() }
                     Prefs.clearRecordState(app)
+                    PunchScheduler.cancelTimeout(app)
                     PunchScheduler.cancelRetry(app)
                     TernDaysWidgetProvider.updateAll(app)
                     DataBus.bump()

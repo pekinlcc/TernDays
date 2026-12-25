@@ -1,6 +1,7 @@
 package app.terndays.android
 
 import android.content.Context
+import app.terndays.android.punch.PunchLog
 import app.terndays.core.PendingPunch
 import app.terndays.core.WidgetStyle
 import java.time.Instant
@@ -41,6 +42,12 @@ object Prefs {
 
     /** 暂停自动打卡(换了新手机后旧手机停用;或临时不想记录)。 */
     fun punchPaused(context: Context): Boolean = sp(context).getBoolean("punch_paused", false)
+
+    fun punchStart(context: Context): Long? = sp(context).getLong("punch_start", 0L).takeIf { it > 0 }
+
+    fun setPunchStart(context: Context, ms: Long?) {
+        sp(context).edit().putLong("punch_start", ms ?: 0L).apply()
+    }
 
     fun setPunchPaused(context: Context, paused: Boolean) {
         sp(context).edit().putBoolean("punch_paused", paused).apply()
@@ -96,6 +103,7 @@ object Prefs {
 
     /** 清除本机数据时一并清掉的偏好(引导完成、外观等保留)。 */
     fun clearRecordState(context: Context) {
+        PunchLog.clear(context)
         sp(context).edit()
             .remove("last_attempt").remove("last_remind_key").remove("threshold_notified")
             .apply()

@@ -84,12 +84,24 @@ class WidgetSummaryTest {
     }
 
     @Test
+    fun `早晚间距有上限，短组件和大字号优先留出提示空间`() {
+        assertEquals(16, WidgetSummary.punchGap(128, 1f, false))
+        assertEquals(16, WidgetSummary.punchGap(210, 1f, false))
+        assertEquals(11, WidgetSummary.punchGap(94, 1f, false))
+        assertEquals(5, WidgetSummary.punchGap(94, 1f, true))
+        assertEquals(6, WidgetSummary.punchGap(128, 1.4f, true))
+        assertEquals(0, WidgetSummary.punchGap(90, 1.5f, true))
+    }
+
+    @Test
     fun `正常打卡时不重复显示下一次计划时间`() {
         fun today(hour: Int, vararg punches: Punch) =
             WidgetSummary.today(now.withHour(hour), punches.toList(), emptyList(), emptyList(), false)
 
         assertNull(today(6).hint)
         val early = today(10, am)
+        assertFalse(early.morningWaiting)
+        assertTrue(early.eveningWaiting)
         assertEquals("待打卡", early.evening)
         assertNull(early.hint)
         val finished = today(19, am, pm)
@@ -169,6 +181,7 @@ class WidgetSummaryTest {
         assertEquals("后台受限", state().status)
         assertEquals("北京", state().morning)
         assertEquals("点击补打", state().evening)
+        assertFalse(state().eveningWaiting)
         assertEquals("18:10 重试", state().hint)
         assertNull(state(delay = null).hint)
         assertNull(state(delay = -1).hint)

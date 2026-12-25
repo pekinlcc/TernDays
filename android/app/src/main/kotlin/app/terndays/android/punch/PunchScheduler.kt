@@ -29,6 +29,7 @@ object PunchScheduler {
 
     const val ACTION_PUNCH = "app.terndays.action.PUNCH"
     const val ACTION_RETRY = "app.terndays.action.PUNCH_RETRY"
+    const val ACTION_TIMEOUT = "app.terndays.action.PUNCH_TIMEOUT"
     const val EXTRA_SLOT = "slot"
     const val EXTRA_RETRY = "retry"
     const val EXTRA_DATE = "date"
@@ -37,6 +38,7 @@ object PunchScheduler {
     private const val REQUEST_CODE = 1001
     private const val REQUEST_CODE_RETRY = 1002
     private const val REQUEST_CODE_NETWORK = 1003
+    private const val REQUEST_CODE_TIMEOUT = 1004
 
     fun attemptMs(intent: Intent?): Long? =
         if (intent?.hasExtra(EXTRA_ATTEMPT_MS) == true) intent.getLongExtra(EXTRA_ATTEMPT_MS, 0L) else null
@@ -82,7 +84,34 @@ object PunchScheduler {
         return runCatching {
             setWakeAlarm(context, ms, retryIntent(context, review))
             ms
-        }.getOrNull()
+        }.onFailure { PunchLog.record(context, review.slot, PunchLog.Event.RETRY_FAILED) }.getOrNull()
+    }
+
+    // 进程内的 Handler 会随应用一起暂停。独立闹钟只负责结束这一轮，不替换主闹钟或重试。
+    private fun timeoutIntent(context: Context, intent: Intent = Intent()): PendingIntent =
+        PendingIntent.getBroadcast(
+            context, REQUEST_CODE_TIMEOUT, intent.setClass(context, PunchReceiver::class.java).setAction(ACTION_TIMEOUT),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    @Synchronized
+    fun armTimeout(context: Context, date: String, slot: Slot, startedMs: Long) {
+        if (slot == Slot.EXTRA || Prefs.punchPaused(context)) return
+        val intent = Intent().putExtra(EXTRA_SLOT, slot.name).putExtra(EXTRA_DATE, date)
+            .putExtra(EXTRA_ATTEMPT_MS, startedMs)
+        runCatching {
+            setWakeAlarm(context, startedMs + TravelRules.TIMEOUT_MS, timeoutIntent(context, intent))
+            Prefs.setPunchStart(context, startedMs)
+        }.onFailure { PunchLog.record(context, slot, PunchLog.Event.WATCHDOG_FAILED) }
+    }
+
+    @Synchronized
+    fun cancelTimeout(context: Context, startedMs: Long? = null): Boolean {
+        val active = Prefs.punchStart(context) ?: return false
+        if (startedMs != null && active != startedMs) return false
+        Prefs.setPunchStart(context, null)
+        runCatching { context.getSystemService(AlarmManager::class.java).cancel(timeoutIntent(context)) }
+        return true
     }
 
     /** 手动确认当前时段后立即撤销提醒，撤销更正时按原来的尝试次数恢复。 */
@@ -140,8 +169,9 @@ object PunchScheduler {
         }
     }
 
-    /** 暂停自动打卡:撤掉定时打卡与重试两类闹钟。 */
+    /** 暂停自动打卡时撤掉定时打卡、超时检查和重试闹钟。 */
     fun cancelAll(context: Context) {
+        cancelTimeout(context)
         runCatching {
             val am = context.getSystemService(AlarmManager::class.java)
             val punch = Intent(context, PunchReceiver::class.java).setAction(ACTION_PUNCH)

@@ -58,15 +58,19 @@ def build(style, preview=False, wide=False):
         header = view(left, "LinearLayout", orientation="horizontal", gravity="center_vertical")
         label(header, 15, ink, "today_title", sample="today", fontFamily=medium, width="wrap_content")
         icon(header, "check", accent, "today_check", layout_marginStart="5dp")
+        # Keep the two punches grouped, with flexible space above and below the pair.
+        gap(left, "punch_group_top")
         for slot, asset, tint, sample in (("am", "sun", sun, "1"), ("pm", "sunset", accent, "2")):
-            gap(left, slot + "_gap")
+            if slot == "pm":
+                view(left, "FrameLayout", paddingTop="16dp", name="punch_gap")
             row = view(left, "LinearLayout", orientation="horizontal", gravity="center_vertical")
             icon(row, asset, tint, slot + "_icon", size="20dp", layout_marginEnd="4dp")
-            label(row, 14, ink, slot + "_time", sample=slot, width="wrap_content", layout_marginEnd="6dp")
+            label(row, 14, muted, slot + "_time", sample=slot, width="wrap_content",
+                  layout_marginEnd="8dp", fontFeatureSettings="tnum")
             label(row, 15, ink, slot, "preview_city_" + sample if preview else None,
                   width="0dp", layout_weight="1", fontFamily=medium)
+        gap(left, "punch_group_bottom")
         if not preview:
-            gap(left, "hint_gap", hidden=True)
             label(left, 13, muted, "hint", visibility="gone")
         view(root, "FrameLayout", "1dp", "match_parent", name="rule", background=color(rule),
              layout_marginHorizontal="10dp", visibility=None if wide else "gone")

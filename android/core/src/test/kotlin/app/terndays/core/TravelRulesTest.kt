@@ -77,6 +77,49 @@ class TravelRulesTest {
     }
 
     @Test
+    fun reliablePositionSettlesBeforeShortBackgroundSuspension() {
+        assertEquals(3_000L, TravelRules.settleDelayMs(0))
+        assertEquals(3_000L, TravelRules.settleDelayMs(2_500))
+        assertEquals(1_000L, TravelRules.settleDelayMs(5_000))
+        assertEquals(0L, TravelRules.settleDelayMs(6_000))
+        assertEquals(0L, TravelRules.settleDelayMs(8_900))
+        assertEquals(0L, TravelRules.settleDelayMs(90_000))
+    }
+
+    @Test
+    fun interruptedLocationRestartsBoundedRetriesWithoutLosingFlightEvidence() {
+        val at = day.atTime(17, 1, 30).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+        val ms = at.toInstant().toEpochMilli()
+        val start = ms - TravelRules.TIMEOUT_MS
+        val first = requireNotNull(TravelRules.interruptedAttempt(day.toString(), Slot.EVENING, start, null, at))
+        assertEquals(PendingPunch(day, Slot.EVENING, Reason.NO_FIX, 1, ms), first)
+        assertEquals(at.toLocalDateTime().plusMinutes(10), TravelRules.nextRetry(first, at.toLocalDateTime()))
+        val old = waiting.copy(lastAttemptMs = start - 600_000)
+        val next = requireNotNull(TravelRules.interruptedAttempt(day.toString(), old.slot, start, old, at))
+        assertEquals(old.copy(attempts = 2, lastAttemptMs = ms), next)
+        assertEquals(at.toLocalDateTime().plusMinutes(30), TravelRules.nextRetry(next, at.toLocalDateTime()))
+        val last = requireNotNull(TravelRules.interruptedAttempt(day.toString(), old.slot, start, old.copy(attempts = 4), at))
+        assertNull(TravelRules.nextRetry(last, at.toLocalDateTime()))
+    }
+
+    @Test
+    fun expiredOrDuplicateTimeoutCannotStartAnotherPunch() {
+        val at = day.atTime(11, 59).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+        val start = at.toInstant().toEpochMilli() - TravelRules.TIMEOUT_MS
+        fun lost(now: java.time.ZonedDateTime, previous: PendingPunch? = null) =
+            TravelRules.interruptedAttempt(day.toString(), Slot.MORNING, start, previous, now)
+        val p = requireNotNull(lost(at))
+        assertNull(TravelRules.nextRetry(p, at.toLocalDateTime()))
+        assertNull(lost(at, p))
+        assertNull(lost(at.plusMinutes(1)))
+        assertNull(lost(at.plusDays(1)))
+        assertNull(lost(at.minusMinutes(5)))
+        assertNull(TravelRules.interruptedAttempt(day.toString(), Slot.MORNING, start - 86_400_000, null, at))
+        assertNull(TravelRules.interruptedAttempt(day.toString(), Slot.EVENING, start, null, at.plusHours(6)))
+        assertNull(TravelRules.interruptedAttempt(day.toString(), Slot.EXTRA, start, null, at))
+    }
+
+    @Test
     fun blockedStartBacksOffWithinOriginalSlotOnly() {
         val start = day.atTime(7, 0).atZone(java.time.ZoneId.of("Asia/Shanghai"))
         var at = start

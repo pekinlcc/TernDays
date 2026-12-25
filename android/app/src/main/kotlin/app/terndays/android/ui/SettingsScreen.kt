@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -53,6 +54,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.terndays.android.R
 import app.terndays.android.migrate.MigrateImportSession
+import app.terndays.android.punch.PunchLog
 import app.terndays.android.util.Perms
 import app.terndays.android.util.VendorKeepAlive
 import app.terndays.core.DayOverride
@@ -92,6 +94,7 @@ fun SettingsScreen(
 
     // 从首页「另有 N 天可补记」进来时直接打开补记(只在首次进入时,旋转后按保存的状态)
     var backfillOpen by rememberSaveable { mutableStateOf(openBackfill) }
+    var logOpen by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val importState = MigrateImportSession.state.value
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -198,6 +201,8 @@ fun SettingsScreen(
                             ) {
                                 VendorKeepAlive.openAutoStartSettings(context)
                             }
+                            HorizontalDivider(color = Td.Divider, thickness = 1.dp)
+                            SettingsLink("打卡日志", "查看闹钟、定位和重试时间") { logOpen = true }
                         }
                     }
                 }
@@ -311,12 +316,12 @@ fun SettingsScreen(
             item {
                 TdCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 16.dp)) {
-                        MigrateRow(
+                        SettingsLink(
                             "迁移到新手机", "本机是旧手机:展示二维码,让新手机扫码接收全部数据",
                             onClick = onMigrate,
                         )
                         HorizontalDivider(color = Td.Divider, thickness = 1.dp)
-                        MigrateRow(
+                        SettingsLink(
                             "从旧手机导入", "本机是新手机:扫旧手机上的二维码,数据经加密局域网直传",
                             onClick = {
                                 scanLauncher.launch(
@@ -370,6 +375,8 @@ fun SettingsScreen(
             item { Spacer(Modifier.navigationBarsPadding().height(8.dp)) }
         }
     }
+
+    if (logOpen) PunchLogDialog { logOpen = false }
 
     when (val s = importState) {
         null -> Unit
@@ -428,7 +435,38 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun MigrateRow(title: String, sub: String, onClick: () -> Unit) {
+private fun PunchLogDialog(onClose: () -> Unit) {
+    val context = LocalContext.current
+    var lines by remember { mutableStateOf(emptyList<String>()) }
+    DisposableEffect(context) {
+        val stop = PunchLog.observe(context) { lines = it }
+        onDispose { stop() }
+    }
+    Dialog(onDismissRequest = onClose) {
+        TdCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("打卡日志", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Td.Ink)
+                Text("本机保留最近 ${PunchLog.LIMIT} 条，显示打卡时的当地时间，不记录位置。", fontSize = 12.sp,
+                    lineHeight = 17.sp, color = Td.Muted)
+                if (lines.isEmpty()) Text("暂无打卡日志", fontSize = 14.sp, color = Td.Muted)
+                else LazyColumn(Modifier.heightIn(max = 400.dp).weight(1f, fill = false)) {
+                    items(lines.size) { index ->
+                        val line = lines[index]
+                        HorizontalDivider(color = Td.Divider)
+                        Column(Modifier.padding(vertical = 8.dp)) {
+                            Text(line.substringBefore('\t'), fontSize = 12.sp, color = Td.Muted)
+                            Text(line.substringAfter('\t'), fontSize = 14.sp, color = Td.Ink)
+                        }
+                    }
+                }
+                TdTextButton("关闭", modifier = Modifier.align(Alignment.End)) { onClose() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsLink(title: String, sub: String, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

@@ -1,6 +1,7 @@
 package app.terndays.core
 
 import java.time.Duration
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZonedDateTime
@@ -34,10 +35,28 @@ object TravelRules {
 
     const val FRESH_MS = 5 * 60_000L
     const val MAX_CACHE_MS = 30 * 60_000L
+    const val TIMEOUT_MS = 90_000L
+    private const val SETTLE_MS = 3_000L
+    private const val EARLY_FINISH_MS = 6_000L
     private val retryMinutes = listOf(PunchRules.RETRY_DELAY.toMinutes(), 30L, 60L, 120L)
 
     // 四轮定时重试用完后，长航班落地仍有一次恢复事件触发的机会。
     fun canRetry(p: PendingPunch) = p.attempts in 1..(retryMinutes.size + 1)
+
+    /** 合格位置才进入短暂择优。晚到的合格点立即交付，不把弱信号当成合格点。 */
+    fun settleDelayMs(elapsedMs: Long): Long =
+        (EARLY_FINISH_MS - elapsedMs.coerceAtLeast(0)).coerceIn(0, SETTLE_MS)
+
+    /** 进程退出后系统闹钟接手超时。已落库、已过时段或新一轮已处理时不再消费次数。 */
+    fun interruptedAttempt(
+        date: String?, slot: Slot?, startedMs: Long, previous: PendingPunch?, now: ZonedDateTime,
+    ): PendingPunch? {
+        if (startedMs <= 0 || startedMs > now.toInstant().toEpochMilli() ||
+            (previous != null && previous.lastAttemptMs >= startedMs)) return null
+        val start = Instant.ofEpochMilli(startedMs).atZone(now.zone)
+        if (start.toLocalDate() != now.toLocalDate() || PunchRules.slotInWindow(start.toLocalTime()) != slot) return null
+        return blockedAttempt(date, slot, previous, now)
+    }
 
     /** 重试只属于排它的那次尝试。旧版闹钟没有时间戳，仍须匹配日期、时段和未确认记录。 */
     fun acceptsRetry(
@@ -45,7 +64,7 @@ object TravelRules {
     ): Boolean = previous != null && previous.date.toString() == date && previous.slot == slot &&
         previous.inWindow(now) && canRetry(previous) && (attemptMs == null || attemptMs == previous.lastAttemptMs)
 
-    /** 启动被拒时没有新定位。保留之前的航班证据和候选城市，拦截状态只属于当前设备。 */
+    /** 启动被拒或进程被中断时没有新定位。保留之前的航班证据和候选城市。 */
     fun blockedAttempt(date: String?, slot: Slot?, previous: PendingPunch?, now: ZonedDateTime): PendingPunch? {
         if (slot == null || date != now.toLocalDate().toString() ||
             slot != PunchRules.slotInWindow(now.toLocalTime())) return null
