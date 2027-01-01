@@ -84,6 +84,23 @@ class WidgetSummaryTest {
     }
 
     @Test
+    fun `宽版一两城与早晚对齐，三城和单栏仍用排行`() {
+        assertFalse(WidgetSummary.pairWithPunches(true, 0, 3))
+        assertTrue(WidgetSummary.pairWithPunches(true, 1, 3))
+        assertTrue(WidgetSummary.pairWithPunches(true, 2, 3))
+        assertFalse(WidgetSummary.pairWithPunches(true, 3, 3))
+        for (count in 0..3) assertFalse(WidgetSummary.pairWithPunches(false, count, 3))
+    }
+
+    @Test
+    fun `字号或尺寸限制显示行数时按实际行数对齐`() {
+        val rows = WidgetSummary.maxRows(160, 1.5f)
+        assertEquals(2, rows)
+        assertTrue(WidgetSummary.pairWithPunches(WidgetSummary.wide(350, 160, 1.5f), 3, rows))
+        assertFalse(WidgetSummary.pairWithPunches(WidgetSummary.wide(260, 160, 1.5f), 3, rows))
+    }
+
+    @Test
     fun `早晚间距有上限，短组件和大字号优先留出提示空间`() {
         assertEquals(16, WidgetSummary.punchGap(128, 1f, false))
         assertEquals(16, WidgetSummary.punchGap(210, 1f, false))

@@ -191,10 +191,10 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
             return Snapshot(now.year, WidgetSummary.build(stats), today)
         }
 
-        private fun layoutFor(style: WidgetStyle): Int = when (style) {
-            WidgetStyle.PLAIN -> R.layout.widget_style_plain
-            WidgetStyle.MATERIAL -> R.layout.widget_style_material
-            WidgetStyle.GRADIENT -> R.layout.widget_style_gradient
+        private fun layoutFor(style: WidgetStyle, paired: Boolean): Int = when (style) {
+            WidgetStyle.PLAIN -> if (paired) R.layout.widget_paired_plain else R.layout.widget_style_plain
+            WidgetStyle.MATERIAL -> if (paired) R.layout.widget_paired_material else R.layout.widget_style_material
+            WidgetStyle.GRADIENT -> if (paired) R.layout.widget_paired_gradient else R.layout.widget_style_gradient
         }
 
         private fun open(context: Context, year: Int, city: String? = null): PendingIntent {
@@ -217,16 +217,19 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
             val inner = column - 2 * pad
             val narrow = inner < 102 * scale
             val rows = WidgetSummary.maxRows(height, scale)
+            val paired = WidgetSummary.pairWithPunches(wide, model.rank.topCities.size, rows)
             val status = model.today
-            val views = RemoteViews(context.packageName, layoutFor(style))
+            val views = RemoteViews(context.packageName, layoutFor(style, paired))
             fun show(id: Int, visible: Boolean) = views.setViewVisibility(id, if (visible) View.VISIBLE else View.GONE)
             fun size(id: Int, sp: Int) = views.setTextViewTextSize(id, TypedValue.COMPLEX_UNIT_SP, sp.toFloat())
             fun px(dp: Int) = (dp * dm.density).roundToInt()
             // 高桌面网格留出更多上下边距，避免最后一行贴住圆角。
             val vertical = ((height - (96 * scale).roundToInt()) / 4).coerceIn(8, 28)
             views.setViewPadding(R.id.widget_root, px(pad), px(vertical), px(pad), px(vertical))
-            show(R.id.widget_today, wide)
-            show(R.id.widget_rule, wide)
+            if (!paired) {
+                show(R.id.widget_today, wide)
+                show(R.id.widget_rule, wide)
+            }
             val check = !wide && status.complete && !narrow
             show(R.id.widget_check, check)
             show(R.id.widget_today_check, wide && status.complete && inner >= 65 * scale + 23)
@@ -269,18 +272,31 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
                 views.setViewPadding(R.id.widget_punch_gap, 0, px(gap), 0, 0)
                 show(R.id.widget_hint, status.hint != null)
                 views.setTextViewText(R.id.widget_hint, status.hint.orEmpty())
-                views.setContentDescription(R.id.widget_today, listOfNotNull(
-                    "今日打卡", "${status.morningTime} ${status.morning}", "${status.eveningTime} ${status.evening}", status.hint,
-                ).joinToString("，"))
+                val morning = "${status.morningTime} ${status.morning}"
+                val evening = "${status.eveningTime} ${status.evening}"
+                if (paired) {
+                    views.setContentDescription(R.id.widget_punch_1, morning)
+                    views.setContentDescription(R.id.widget_punch_2, evening)
+                } else {
+                    views.setContentDescription(R.id.widget_today,
+                        listOfNotNull("今日打卡", morning, evening, status.hint).joinToString("，"))
+                }
             }
             views.setContentDescription(R.id.widget_header, "${model.rank.yearLabel}累计，今日${status.status}")
             if (!preview) views.setOnClickPendingIntent(R.id.widget_root, open(context, model.year))
             val unit = context.getString(R.string.widget_unit_day)
-            for (i in CITY_ROW_IDS.indices) {
+            val rowCount = if (paired) 2 else CITY_ROW_IDS.size
+            for (i in 0 until rowCount) {
                 val line = model.rank.topCities.getOrNull(i)?.takeIf { i < rows }
                 val row = CITY_ROW_IDS[i]
-                show(row, line != null)
-                show(CITY_GAP_IDS[i], line != null)
+                if (paired) {
+                    // 单城时保留晚间右侧的宽度和行高，不展示或响应原来第二城的点击。
+                    views.setViewVisibility(row, if (line == null) View.INVISIBLE else View.VISIBLE)
+                    if (line == null && !preview) views.setOnClickPendingIntent(row, null)
+                } else {
+                    show(row, line != null)
+                    show(CITY_GAP_IDS[i], line != null)
+                }
                 if (line == null) continue
                 val compact = narrow || (line.days.length >= 5 && column < 170)
                 size(CITY_NAME_IDS[i], if (compact || line.name.length > 3) 14 else 16)
@@ -291,6 +307,7 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
                 views.setContentDescription(row, "${line.name} ${line.days} $unit")
                 if (!preview) views.setOnClickPendingIntent(row, open(context, model.year, line.key))
             }
+            if (paired) return views
             show(R.id.widget_empty, model.rank.topCities.isEmpty())
             val empty = when {
                 status.pending -> "确认城市后计入天数"

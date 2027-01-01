@@ -105,6 +105,10 @@ object WidgetSummary {
         widthDp >= 250 + 80 * (scale - 1).coerceAtLeast(0f) &&
             (heightDp <= 0 || heightDp >= 28 + 76 * scale)
 
+    /** 宽版只有一两行时与早晚记录共用行。按实际可见的行数判断，兼顾缩短组件和大字号。 */
+    fun pairWithPunches(wide: Boolean, cityCount: Int, maxRows: Int): Boolean =
+        wide && minOf(cityCount, maxRows) in 1..2
+
     data class Model(
         val yearLabel: String,          // "2026 年"
         val topCities: List<CityLine>,  // 按天数降序，最多 topN 个
