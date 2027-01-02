@@ -95,7 +95,7 @@ class PunchService : Service() {
         } catch (e: RuntimeException) {
             // 系统既可能拒绝启动，也可能在服务升为前台时才拒绝。
             if (e !is SecurityException && e !is IllegalStateException) throw e
-            handleStartFailure(intent, e)
+            handleUnavailable(intent, e)
             stopIfIdle()
             return START_NOT_STICKY
         }
@@ -135,13 +135,7 @@ class PunchService : Service() {
                     return START_NOT_STICKY
                 }
                 // 闹钟(或重试)被系统推迟到窗口外：本时段作废。重试落到窗口外同样要说一声,不能静默
-                if (requested != null) {
-                    recordAttempt(requested, "late", "被系统推迟到了窗口之外")
-                    remindOnce(
-                        now.toLocalDate(), requested, "late",
-                        "${slotLabel(requested)}没能按时记录", LATE_TEXT,
-                    )
-                }
+                if (requested != null) reportLateAlarm(intent, requested, now)
                 stopIfIdle()
                 return START_NOT_STICKY
             }
@@ -230,9 +224,9 @@ class PunchService : Service() {
         pending.firstOrNull { it.slot != Slot.EXTRA }?.let { armTimeout(it) }
         PunchLog.record(this, pending.firstOrNull()?.slot, PunchLog.Event.START)
 
-        // 系统定位总开关关掉时不必白等 90 秒,也不排重试(重试同样拿不到)
-        if (Build.VERSION.SDK_INT >= 28 && !lm.isLocationEnabled) {
-            deliver(gen, bestCached(lm), fromCache = true, failure = Failure.LOCATION_OFF)
+        // 开关可能在启动服务期间变化。关闭时不读取旧位置，改由闹钟复查。
+        if (!Perms.locationServicesEnabled(this)) {
+            deliver(gen, null, fromCache = false, failure = Failure.LOCATION_OFF)
             return
         }
 
@@ -253,7 +247,11 @@ class PunchService : Service() {
                     @Deprecated("Android 10 起不再调用")
                     override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) = Unit
                     override fun onProviderEnabled(provider: String) = Unit
-                    override fun onProviderDisabled(provider: String) = Unit
+                    override fun onProviderDisabled(provider: String) {
+                        if (!Perms.locationServicesEnabled(this@PunchService)) {
+                            deliver(gen, null, fromCache = false, failure = Failure.LOCATION_OFF)
+                        }
+                    }
                 }
                 lm.requestLocationUpdates(p, 1_000L, 0f, listener, Looper.getMainLooper())
                 listeners.add(listener)
@@ -269,7 +267,7 @@ class PunchService : Service() {
                 !Perms.locationServicesEnabled(this) -> Failure.LOCATION_OFF
                 else -> Failure.NO_FIX
             }
-            deliver(gen, if (failure == Failure.PERMISSION) null else bestCached(lm), true, failure)
+            deliver(gen, if (failure == Failure.NO_FIX) bestCached(lm) else null, true, failure)
             return
         }
 
@@ -279,6 +277,10 @@ class PunchService : Service() {
     private fun timeOut(gen: Int) {
         if (!locating || gen != generation) return
         PunchLog.record(this, pending.firstOrNull()?.slot, PunchLog.Event.TIMEOUT)
+        if (!Perms.locationServicesEnabled(this)) {
+            deliver(gen, null, fromCache = false, failure = Failure.LOCATION_OFF)
+            return
+        }
         val cached = bestCached(getSystemService(LocationManager::class.java))
         val useCache = cached != null && isBetter(cached, bestFix)
         deliver(gen, if (useCache) cached else bestFix, fromCache = useCache, failure = Failure.NO_FIX)
@@ -359,8 +361,15 @@ class PunchService : Service() {
         pending.clear()
 
         val airplane = PunchScheduler.airplaneMode(this)
-        if (location == null && failure != Failure.NO_FIX && !(airplane && failure == Failure.LOCATION_OFF)) {
-            decisions.forEach { onFailed(it, failure) }
+        if (failure != Failure.NO_FIX) {
+            decisions.forEach { d ->
+                if (failure == Failure.LOCATION_OFF) {
+                    waitForLocation(d.date.toString(), d.slot, expected = d.previous, newAttempt = true)
+                } else {
+                    recordAttempt(d.slot, "permission", "缺定位权限")
+                    remindOnce(d.date, d.slot, "perm", PERM_TITLE, PERM_TEXT)
+                }
+            }
             disarmTimeout()
             stopIfIdle()
             return
@@ -411,8 +420,7 @@ class PunchService : Service() {
                             suggestion?.cityKey, suggestion?.cityName,
                         )
                         if (db.saveAttempt(null, review)) {
-                            val retry = if (failure == Failure.LOCATION_OFF && !airplane) null
-                                else PunchScheduler.scheduleRetry(app, review)
+                            val retry = PunchScheduler.scheduleRetry(app, review)
                             PunchScheduler.watchNetwork(app, review)
                             val detail = when (reason) {
                                 Reason.FLIGHT -> "疑似在途，等待落地"
@@ -475,33 +483,12 @@ class PunchService : Service() {
                     if (saved) {
                         // 打上了:撤掉这个时段的重试与旧的失败提醒,别留着和首页矛盾的通知
                         PunchScheduler.cancelRetry(this)
-                        if (failure == Failure.LOCATION_OFF) {
-                            // 定位关着但有缓存:这次先记上了,提醒一次打开定位
-                            decisions.firstOrNull()?.let {
-                                remindOnce(it.date, it.slot, "off", OFF_TITLE, OFF_CACHED_TEXT)
-                            }
-                        } else {
-                            getSystemService(NotificationManager::class.java).cancel(NOTIF_REMIND_ID)
-                        }
+                        getSystemService(NotificationManager::class.java).cancel(NOTIF_REMIND_ID)
                     }
                     if (pending.isNotEmpty() && !locating) requestLocation() else stopIfIdle()
                 }
             }
         }.start()
-    }
-
-    private fun onFailed(d: Decision, failure: Failure) {
-        when (failure) {
-            Failure.LOCATION_OFF -> {
-                recordAttempt(d.slot, "location_off", "系统定位服务已关闭")
-                remindOnce(d.date, d.slot, "off", OFF_TITLE, OFF_TEXT, punchAction = true)
-            }
-            Failure.PERMISSION -> {
-                recordAttempt(d.slot, "permission", "缺定位权限")
-                remindOnce(d.date, d.slot, "perm", PERM_TITLE, PERM_TEXT)
-            }
-            Failure.NO_FIX -> Unit // 可恢复失败已由 deliver 保存待确认项并处理重试
-        }
     }
 
     /** 没有进行中的定位、落库与待决请求时才真正退出。 */
@@ -555,6 +542,10 @@ class PunchService : Service() {
             if (db.isSettled(now.toLocalDate(), slot)) return
             val previous = db.reviews().firstOrNull { it.inWindow(now.toLocalDateTime()) }
             val review = TravelRules.interruptedAttempt(date, slot, stamp, previous, now) ?: return
+            if (Perms.missing(context) == Perms.Missing.LOCATION_SERVICES) {
+                context.waitForLocation(date, slot, expected = previous, newAttempt = true)
+                return
+            }
             if (!db.saveAttempt(null, review)) return
             val retry = if (Perms.missing(context) == null) PunchScheduler.scheduleRetry(context, review) else null
             if (retry != null) PunchScheduler.watchNetwork(context, review)
@@ -575,8 +566,7 @@ class PunchService : Service() {
         private const val BG_TITLE = "后台打卡需要「始终允许」"
         private const val BG_TEXT = "定位权限现在是「仅使用期间」，到点时应用在后台拿不到位置。请在系统设置里改为「始终允许」"
         private const val OFF_TITLE = "系统定位服务已关闭"
-        private const val OFF_TEXT = "这次没能记录。打开系统「定位服务」后会恢复自动打卡；现在打开应用可立即补打"
-        private const val OFF_CACHED_TEXT = "这次先用最近的位置记上了。请打开系统「定位服务」，否则之后会记不上"
+        private const val OFF_TEXT = "定位仍不可用，请检查系统定位和睡眠省电设置。可在首页确认这次的城市。"
         private const val FAIL_TEXT = "没拿到定位。打开应用会立即补打；已过窗口的日子可在首页点「纠正」手动指定城市"
         private const val LATE_TEXT = "系统把这次打卡推迟到了窗口之外。打开应用可查看，可在首页点「纠正」手动指定城市"
 
@@ -615,7 +605,8 @@ class PunchService : Service() {
                     "no_fix" -> PunchLog.Event.NO_FIX
                     "blocked" -> PunchLog.Event.BLOCKED
                     "failed", "late" -> PunchLog.Event.FAILED
-                    "location_off", "permission", "needs_always" -> PunchLog.Event.PERMISSION
+                    "location_off" -> PunchLog.Event.LOCATION_OFF
+                    "permission", "needs_always" -> PunchLog.Event.PERMISSION
                     else -> null
                 }
                 if (event != null) PunchLog.record(this, slot, event, retryAtMs)
@@ -666,23 +657,48 @@ class PunchService : Service() {
             if (attemptMs != null) intent.putExtra(PunchScheduler.EXTRA_ATTEMPT_MS, attemptMs)
             if (fromForeground) intent.putExtra(EXTRA_FOREGROUND, true)
             if (Prefs.punchPaused(context)) return
+            // 部分设备在系统定位关闭时连定位前台服务都不允许启动。
+            if (slot != null && slot != Slot.EXTRA && !Perms.locationServicesEnabled(context)) {
+                context.applicationContext.handleUnavailable(intent, cause = null)
+                return
+            }
             try {
                 checkNotNull(context.startForegroundService(intent))
             } catch (e: Exception) {
-                context.applicationContext.handleStartFailure(intent, e)
+                context.applicationContext.handleUnavailable(intent, e)
             }
         }
 
         private fun Intent.requestedSlot() = getStringExtra(PunchScheduler.EXTRA_SLOT)
             ?.let { runCatching { Slot.valueOf(it) }.getOrNull() }
 
-        /** 未启动定位也算一次尝试。先持久化并排闹钟，再刷新界面、发一次提醒。 */
-        private fun Context.handleStartFailure(intent: Intent?, cause: Exception) {
-            android.util.Log.w("PunchService", "无法启动定位服务", cause)
+        /** 同日闹钟拖过中午时仍告知用户。已确认的记录和被替换的旧重试不提醒。 */
+        private fun Context.reportLateAlarm(intent: Intent, slot: Slot, now: ZonedDateTime) {
+            val date = now.toLocalDate()
+            val requestedDate = intent.getStringExtra(PunchScheduler.EXTRA_DATE)
+            if (requestedDate != null && requestedDate != date.toString()) return
+            if (slot != Slot.MORNING || now.toLocalTime() < PunchRules.MORNING_WINDOW_END) return
+            val db = PunchDb.get(this)
+            if (db.isSettled(date, slot)) return
+            if (intent.getBooleanExtra(PunchScheduler.EXTRA_RETRY, false)) {
+                val previous = db.reviews().firstOrNull { it.date == date && it.slot == slot }
+                if (!TravelRules.matchesRetry(previous, requestedDate, slot, PunchScheduler.attemptMs(intent))) return
+            }
+            recordAttempt(slot, "late", "被系统推迟到了窗口之外")
+            remindOnce(date, slot, "late", "${slotLabel(slot)}没能按时记录", LATE_TEXT)
+        }
+
+        /** 预检不通过和系统拒绝启动走同一条路径。开关关闭不等于权限被收回。 */
+        private fun Context.handleUnavailable(intent: Intent?, cause: Exception?) {
+            if (cause != null) android.util.Log.w("PunchService", "无法启动定位服务", cause)
             if (intent == null || !Prefs.onboardingDone(this) || Prefs.punchPaused(this)) return
             val now = ZonedDateTime.now()
             val date = now.toLocalDate()
             val slot = intent.requestedSlot() ?: return
+            if (slot != Slot.EXTRA && PunchRules.slotInWindow(now.toLocalTime()) == null) {
+                reportLateAlarm(intent, slot, now)
+                return
+            }
             val requestedDate = intent.getStringExtra(PunchScheduler.EXTRA_DATE)
             val retry = intent.getBooleanExtra(PunchScheduler.EXTRA_RETRY, false)
             val db = PunchDb.get(this)
@@ -693,12 +709,15 @@ class PunchService : Service() {
                 )) return
             val review = TravelRules.blockedAttempt(requestedDate, slot, previous, now)
             if (review == null && slot != Slot.EXTRA) return
-            val missing = Perms.missing(this)
-            if (missing != null && previous != null) PunchScheduler.cancelRetry(this)
+            if (cause != null) PunchLog.record(this, slot, PunchLog.Event.START_FAILED)
+            // 若开关恰在预检之后恢复，仍先登记待补打，再按恢复事件提前重试。
+            val missing = Perms.missing(this) ?: Perms.Missing.LOCATION_SERVICES.takeIf { cause == null }
+            if (previous != null && (missing == Perms.Missing.LOCATION || missing == Perms.Missing.BACKGROUND)) {
+                PunchScheduler.cancelRetry(this)
+            }
             when (missing) {
                 Perms.Missing.LOCATION_SERVICES -> {
-                    recordAttempt(slot, "location_off", "系统定位服务已关闭")
-                    remindOnce(date, slot, "off", OFF_TITLE, OFF_TEXT)
+                    waitForLocation(requestedDate, slot, expected = previous, newAttempt = retry)
                 }
                 Perms.Missing.LOCATION -> {
                     recordAttempt(slot, "permission", "缺定位权限")
@@ -724,6 +743,47 @@ class PunchService : Service() {
             }
         }
 
+        /** 只排复查，不用旧坐标补打。与恢复广播、手动确认共用锁，避免覆盖刚提前的闹钟。 */
+        private fun Context.waitForLocation(
+            date: String?, slot: Slot, expected: PendingPunch?, newAttempt: Boolean,
+        ) = synchronized(PunchScheduler) {
+            if (Prefs.punchPaused(this)) return
+            val now = ZonedDateTime.now()
+            val db = PunchDb.get(this)
+            if (db.isSettled(now.toLocalDate(), slot)) return
+            if (slot == Slot.EXTRA) {
+                recordAttempt(slot, "location_off", "系统定位服务已关闭")
+                remindOnce(now.toLocalDate(), slot, "off", OFF_TITLE, "请开启系统定位后重新打开应用记录首点。")
+                return
+            }
+            val previous = db.reviews().firstOrNull { it.slot == slot && it.date == now.toLocalDate() }
+            if (previous != expected) return
+            val next = TravelRules.blockedAttempt(date, slot, previous, now) ?: return
+            val last = Prefs.lastAttempt(this)?.takeIf {
+                previous != null && it.atMs >= previous.lastAttemptMs && it.activeReview(listOf(previous), now) != null
+            }
+            val due = if (!newAttempt && previous != null) {
+                TravelRules.pendingCheck(previous, now, last?.retryAtMs)
+            } else null
+            // 打开应用、开机或重复广播不消耗未到期的复查，也不重置用尽的次数。
+            val review = when {
+                previous != null && !newAttempt && TravelRules.keepWaiting(previous, due) -> previous
+                previous == null && PunchScheduler.airplaneMode(this) -> next.copy(reason = Reason.FLIGHT)
+                else -> next
+            }
+            if (review != previous && !db.saveAttempt(null, review)) return
+            val at = PunchScheduler.scheduleRetry(this, review, due)
+            if (review != previous || last?.result != "location_off" || last.retryAtMs != at) {
+                recordAttempt(slot, "location_off", "系统定位暂时关闭", at)
+            }
+            if (Perms.locationServicesEnabled(this)) {
+                // 预检到落库之间可能已经收到过恢复广播。
+                PunchScheduler.expediteRetry(this, locationRestored = true)
+            } else if (at == null) {
+                remindOnce(review.date, slot, "off", OFF_TITLE, OFF_TEXT)
+            }
+        }
+
         /**
          * 打开应用/开机/时区变化时调用：
          *  1. 处于打卡窗口内且该时段缺记录 → 补打该时段；
@@ -735,28 +795,32 @@ class PunchService : Service() {
             if (!Prefs.onboardingDone(context) || Prefs.punchPaused(context)) return
             val app = context.applicationContext
             // DB 查询(首次含建库)不占主线程
-            Thread {
-                try {
-                    val db = PunchDb.get(app)
-                    val now = LocalDateTime.now()
-                    val slot = PunchRules.slotToBackfill(
-                        now,
-                        hasMorning = db.isSettled(now.toLocalDate(), Slot.MORNING),
-                        hasEvening = db.isSettled(now.toLocalDate(), Slot.EVENING),
-                    )
-                    when {
-                        slot != null -> {
-                            val current = db.reviews().firstOrNull { it.inWindow(now) }
-                            if (fromForeground || current == null || TravelRules.canRetry(current)) {
-                                start(app, slot, fromForeground = fromForeground, date = now.toLocalDate().toString())
-                            }
+            Thread { backfillNow(app, fromForeground) }.apply { isDaemon = true }.start()
+        }
+
+        /** 由后台线程调用。广播接收器应等到重排复查完成再结束。 */
+        internal fun backfillNow(app: Context, fromForeground: Boolean = false) {
+            if (!Prefs.onboardingDone(app) || Prefs.punchPaused(app)) return
+            try {
+                val db = PunchDb.get(app)
+                val now = LocalDateTime.now()
+                val slot = PunchRules.slotToBackfill(
+                    now,
+                    hasMorning = db.isSettled(now.toLocalDate(), Slot.MORNING),
+                    hasEvening = db.isSettled(now.toLocalDate(), Slot.EVENING),
+                )
+                when {
+                    slot != null -> {
+                        val current = db.reviews().firstOrNull { it.inWindow(now) }
+                        if (fromForeground || current == null || TravelRules.canRetry(current)) {
+                            start(app, slot, fromForeground = fromForeground, date = now.toLocalDate().toString())
                         }
-                        !db.hasAnyPunch() && db.recordCount() == 0 -> start(app, Slot.EXTRA, fromForeground = fromForeground)
                     }
-                } catch (_: Exception) {
-                    // 补打检查失败不影响主流程,下次打开再试
+                    !db.hasAnyPunch() && db.recordCount() == 0 -> start(app, Slot.EXTRA, fromForeground = fromForeground)
                 }
-            }.apply { isDaemon = true }.start()
+            } catch (_: Exception) {
+                // 补打检查失败不影响主流程,下次打开再试
+            }
         }
     }
 }

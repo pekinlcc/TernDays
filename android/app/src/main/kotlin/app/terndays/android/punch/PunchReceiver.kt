@@ -3,13 +3,9 @@ package app.terndays.android.punch
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import app.terndays.android.DataBus
+import android.location.LocationManager
 import app.terndays.android.Prefs
-import app.terndays.android.db.PunchDb
-import app.terndays.android.util.Perms
-import app.terndays.android.widget.TernDaysWidgetProvider
 import app.terndays.core.Slot
-import java.time.ZonedDateTime
 
 class PunchReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -32,24 +28,14 @@ class PunchReceiver : BroadcastReceiver() {
             }.start()
             return
         }
-        if (intent.action == PunchScheduler.ACTION_NETWORK || intent.action == Intent.ACTION_AIRPLANE_MODE_CHANGED) {
+        val locationChanged = intent.action == LocationManager.MODE_CHANGED_ACTION
+        if (locationChanged || intent.action == PunchScheduler.ACTION_NETWORK || intent.action == Intent.ACTION_AIRPLANE_MODE_CHANGED) {
             if (intent.action == PunchScheduler.ACTION_NETWORK) PunchScheduler.stopWatching(context)
-            if (!Prefs.onboardingDone(context) || Prefs.punchPaused(context) ||
-                PunchScheduler.airplaneMode(context) || Perms.missing(context) != null) return
+            if (locationChanged && Prefs.lastAttempt(context)?.result != "location_off") return
             val result = goAsync()
             Thread {
                 try {
-                    val now = ZonedDateTime.now()
-                    val review = PunchDb.get(context).reviews().firstOrNull { it.inWindow(now.toLocalDateTime()) }
-                    if (review != null) {
-                        val at = PunchScheduler.scheduleRetry(context, review, recovery = true)
-                        val last = Prefs.lastAttempt(context)
-                        if (at != null && last != null && last.activeReview(listOf(review), now) != null) {
-                            Prefs.setLastAttempt(context, last.copy(retryAtMs = at))
-                            DataBus.bump()
-                            runCatching { TernDaysWidgetProvider.pushAllSync(context) }
-                        }
-                    }
+                    PunchScheduler.expediteRetry(context.applicationContext, locationChanged)
                 } finally {
                     result.finish()
                 }

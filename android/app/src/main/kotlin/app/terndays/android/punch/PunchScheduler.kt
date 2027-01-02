@@ -10,9 +10,12 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.provider.Settings
+import app.terndays.android.DataBus
 import app.terndays.android.Prefs
+import app.terndays.android.db.PunchDb
 import app.terndays.android.util.Intents
 import app.terndays.android.util.Perms
+import app.terndays.android.widget.TernDaysWidgetProvider
 import app.terndays.core.PendingPunch
 import app.terndays.core.PunchRules
 import app.terndays.core.Slot
@@ -67,24 +70,46 @@ object PunchScheduler {
     fun airplaneMode(context: Context): Boolean =
         Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
 
-    /** 飞行模式关闭和恢复网络只触发同一时段的重试，不能重新开始计数。 */
-    fun scheduleRetry(context: Context, review: PendingPunch, recovery: Boolean = false): Long? {
+    /** 正常重试按已用次数退避，恢复广播或重启可指定同一时段内的复查时间。 */
+    @Synchronized
+    fun scheduleRetry(context: Context, review: PendingPunch, atMs: Long? = null): Long? {
         if (Prefs.punchPaused(context)) return null
         val zone = ZoneId.systemDefault()
         val now = LocalDateTime.now(zone)
         if (!review.inWindow(now)) return null
-        val at = if (recovery) TravelRules.recoveryTime(review, now, System.currentTimeMillis())
-            else TravelRules.nextRetry(review, now)
-        if (at == null) {
+        val ms = atMs ?: TravelRules.nextRetry(review, now)?.atZone(zone)?.toInstant()?.toEpochMilli()
+        if (ms == null) {
             // 前台提前尝试也可能用尽次数，此时上轮的闹钟可能还没响。
-            if (!recovery) cancelRetry(context)
+            cancelRetry(context)
             return null
         }
-        val ms = at.atZone(zone).toInstant().toEpochMilli()
+        if (!review.inWindow(java.time.Instant.ofEpochMilli(ms).atZone(zone).toLocalDateTime())) return null
         return runCatching {
             setWakeAlarm(context, ms, retryIntent(context, review))
             ms
         }.onFailure { PunchLog.record(context, review.slot, PunchLog.Event.RETRY_FAILED) }.getOrNull()
+    }
+
+    /** 重新读取当前开关和待确认项。已经完成、手动确认或正在定位时不另外启动服务。 */
+    @Synchronized
+    fun expediteRetry(context: Context, locationRestored: Boolean) {
+        if (!Prefs.onboardingDone(context) || Prefs.punchPaused(context) ||
+            airplaneMode(context) || Perms.missing(context) != null) return
+        val now = ZonedDateTime.now()
+        val review = PunchDb.get(context).reviews().firstOrNull { it.inWindow(now.toLocalDateTime()) } ?: return
+        val started = Prefs.punchStart(context)
+        if (started != null && started > review.lastAttemptMs &&
+            now.toInstant().toEpochMilli() - started in 0..TravelRules.TIMEOUT_MS) return
+        val last = Prefs.lastAttempt(context)?.takeIf { it.activeReview(listOf(review), now) != null }
+        if (locationRestored && last?.result != "location_off") return
+        val requested = TravelRules.earlierRetry(review, now, last?.retryAtMs, locationRestored) ?: return
+        val at = scheduleRetry(context, review, requested) ?: return
+        if (locationRestored) PunchLog.record(context, review.slot, PunchLog.Event.LOCATION_RESTORED, at)
+        if (last != null) {
+            Prefs.setLastAttempt(context, last.copy(retryAtMs = at))
+            DataBus.bump()
+            TernDaysWidgetProvider.updateAll(context)
+        }
     }
 
     // 进程内的 Handler 会随应用一起暂停。独立闹钟只负责结束这一轮，不替换主闹钟或重试。
@@ -115,6 +140,7 @@ object PunchScheduler {
     }
 
     /** 手动确认当前时段后立即撤销提醒，撤销更正时按原来的尝试次数恢复。 */
+    @Synchronized
     fun onReviewChanged(context: Context, before: PendingPunch?, after: PendingPunch?) {
         if (before == after) return
         val last = Prefs.lastAttempt(context)
@@ -122,7 +148,8 @@ object PunchScheduler {
             cancelRetry(context)
             context.getSystemService(NotificationManager::class.java).cancel(PunchService.NOTIF_REMIND_ID)
         }
-        val at = after?.takeIf { Perms.missing(context) == null }?.let { scheduleRetry(context, it) }
+        val at = after?.takeIf { Perms.anyLocation(context) && Perms.backgroundLocation(context) }
+            ?.let { scheduleRetry(context, it, TravelRules.pendingCheck(it, ZonedDateTime.now(), null)) }
         val review = after ?: before ?: return
         if (last != null && last.activeReview(listOf(review), ZonedDateTime.now()) != null) {
             Prefs.setLastAttempt(context, last.copy(retryAtMs = at))
@@ -186,6 +213,7 @@ object PunchScheduler {
     }
 
     /** 该时段已经打上:撤掉还没触发的重试,免得到点又闪一次前台通知。 */
+    @Synchronized
     fun cancelRetry(context: Context) {
         stopWatching(context)
         runCatching {

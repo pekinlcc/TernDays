@@ -58,9 +58,11 @@ object Prefs {
      * result:ok / review / blocked / no_fix / location_off / permission / needs_always / paused
      */
     data class Attempt(val atMs: Long, val slot: String, val result: String, val detail: String, val retryAtMs: Long?) {
+        val tracksReview get() = result == "review" || result == "blocked" || result == "location_off"
+
         /** 旧的提醒不能盖住手动确认、已补打或另一个时段。 */
         fun activeReview(reviews: List<PendingPunch>, now: ZonedDateTime): PendingPunch? {
-            if (result != "review" && result != "blocked") return null
+            if (!tracksReview) return null
             if (Instant.ofEpochMilli(atMs).atZone(now.zone).toLocalDate() != now.toLocalDate()) return null
             return reviews.firstOrNull { it.slot.name == slot && it.inWindow(now.toLocalDateTime()) }
         }

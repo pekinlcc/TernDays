@@ -127,7 +127,12 @@ fun HomeScreen(
     val dataVersion = DataBus.version.intValue
     val paused = remember(tick, dataVersion) { Prefs.punchPaused(context) }
     val attempt = remember(tick, dataVersion) { Prefs.lastAttempt(context) }
-    val issue = remember(tick) { Health.firstIssue(context) }
+    val missing = remember(tick, dataVersion) { Perms.missing(context) }
+    val reviewState = ReviewState(data?.reviews.orEmpty(), attempt, paused, missing)
+    val issue = remember(tick, dataVersion) { Health.firstIssue(context, missing) }
+        .takeUnless {
+            it == Health.Issue.LOCATION_SERVICES && (reviewState.waiting != null || (data == null && !load.failed))
+        }
     var future by remember { mutableStateOf(emptyList<Punch>()) }
     var thresholdStatus by remember { mutableStateOf(emptyList<Thresholds.Status>()) }
     LaunchedEffect(tick, dataVersion) {
@@ -243,7 +248,7 @@ fun HomeScreen(
             }
             if (isCurrentYear) {
                 item {
-                    TodayCard(d, attempt, paused, onCorrect = { correctScope = it; correctingDate = today }) {
+                    TodayCard(d, attempt, paused, reviewState, onCorrect = { correctScope = it; correctingDate = today }) {
                         reviewing = it.date to it.slot
                     }
                 }
@@ -387,7 +392,7 @@ fun HomeScreen(
 private fun PendingPunch.halfLabel() = if (slot == Slot.MORNING) "上半天" else "下半天"
 
 /**
- * 首页警示按优先级只挑第一个没满足的项:系统定位 → 定位权限 → 后台定位 → 通知 → 电池优化。
+ * 首页警示按优先级只挑第一个没满足的项:定位权限 → 后台定位 → 系统定位 → 通知 → 电池优化。
  * 前三项直接决定能不能打卡(醒目样式),后两项影响可靠性(弱一级样式)。
  */
 private object Health {
@@ -395,7 +400,7 @@ private object Health {
         LOCATION_SERVICES(true), LOCATION(true), BACKGROUND(true), NOTIFICATIONS(false), BATTERY(false), COARSE(false)
     }
 
-    fun firstIssue(context: Context): Issue? = when (Perms.missing(context)) {
+    fun firstIssue(context: Context, missing: Perms.Missing?): Issue? = when (missing) {
         Perms.Missing.LOCATION_SERVICES -> Issue.LOCATION_SERVICES
         Perms.Missing.LOCATION -> Issue.LOCATION
         Perms.Missing.BACKGROUND -> Issue.BACKGROUND
@@ -567,18 +572,30 @@ private fun BigStat(value: String, label: String) {
     }
 }
 
+/** 定位开关恢复后，可能还在等已安排的补打。用当前开关状态区分这两个阶段。 */
+private class ReviewState(
+    reviews: List<PendingPunch>, attempt: Prefs.Attempt?, paused: Boolean, missing: Perms.Missing?,
+) {
+    private val now = ZonedDateTime.now()
+    private val active = attempt?.activeReview(reviews, now)?.takeUnless { paused }
+    val locationOff = missing == Perms.Missing.LOCATION_SERVICES
+    val retry = attempt?.retryAtMs?.let { scheduled ->
+        if (active != null && (missing == null || (locationOff && attempt.result == "location_off"))) {
+            TravelRules.pendingCheck(active, now, scheduled)
+        } else null
+    }
+    val waiting = active?.takeIf { retry != null && attempt?.result == "location_off" }
+    val blocked = active?.takeIf { missing == null && attempt?.result == "blocked" }
+}
+
 @Composable
 private fun TodayCard(
-    data: YearData?, attempt: Prefs.Attempt?, paused: Boolean,
+    data: YearData?, attempt: Prefs.Attempt?, paused: Boolean, state: ReviewState,
     onCorrect: (OverrideScope?) -> Unit, onReview: (PendingPunch) -> Unit,
 ) {
     val today = LocalDate.now()
     val context = LocalContext.current
     val reviews = data?.reviews.orEmpty().filter { it.date == today }
-    val activeReview = attempt?.activeReview(reviews, ZonedDateTime.now())?.takeUnless { paused }
-    val canRetry = activeReview != null && Perms.missing(context) == null
-    val blocked = activeReview?.takeIf { canRetry && attempt.result == "blocked" }
-    val retry = attempt?.retryAtMs?.takeIf { canRetry && it > System.currentTimeMillis() }
     val punches = data?.punches?.filter { it.localDate == today } ?: emptyList()
     val extra = punches.firstOrNull { it.slot == Slot.EXTRA }
     val (morning, evening) = DayCounting.halfSamples(
@@ -602,32 +619,44 @@ private fun TodayCard(
             val pending = PunchRules.pendingSlots(LocalTime.now().hour)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 PunchCell(R.drawable.ic_sun, Td.Sunrise, "07:00", morning, Slot.MORNING in pending,
-                    Modifier.weight(1f), reviews.find { it.slot == Slot.MORNING }, paused, blocked?.slot == Slot.MORNING) {
+                    Modifier.weight(1f), reviews.find { it.slot == Slot.MORNING }, paused, state) {
                     onCorrect(OverrideScope.MORNING)
                 }
                 Box(Modifier.width(1.dp).height(48.dp).background(Td.Border))
                 PunchCell(R.drawable.ic_sunset, Td.Muted, "17:00", evening, Slot.EVENING in pending,
-                    Modifier.weight(1f).padding(start = 20.dp), reviews.find { it.slot == Slot.EVENING }, paused, blocked?.slot == Slot.EVENING) {
+                    Modifier.weight(1f).padding(start = 20.dp), reviews.find { it.slot == Slot.EVENING }, paused, state) {
                     onCorrect(OverrideScope.EVENING)
                 }
             }
             for (r in reviews) {
                 val active = r.inWindow(LocalDateTime.now()) && !paused
+                val title = when (r) {
+                    state.waiting -> if (state.locationOff) "等待定位服务恢复" else "等待自动补打"
+                    state.blocked -> "${r.halfLabel()}后台打卡受限"
+                    else -> "${r.halfLabel()}待确认"
+                }
                 val detail = when {
                     !active -> "这个时段尚未计入统计，请确认停留城市。"
-                    r == blocked -> "系统拦截了后台定位。现在可以补打，也可以直接确认城市。"
+                    r == state.waiting && state.locationOff -> "系统定位暂时关闭，若在本时段内恢复，会尝试自动补打。"
+                    r == state.waiting -> "系统定位已恢复，也可以立即补打或确认城市。"
+                    r == state.blocked -> "系统拦截了后台定位。现在可以补打，也可以直接确认城市。"
                     r.reason == TravelRules.Reason.FLIGHT -> "疑似在途中，落地后可重新定位。"
                     r.reason == TravelRules.Reason.CACHE -> "仅有较早的位置，暂不计入统计。"
                     else -> "没有可靠的位置，暂不计入统计。"
                 }
                 val actions = buildList<Pair<String, () -> Unit>> {
-                    if (active) add((if (r == blocked) "立即补打" else "重新定位") to {
-                        PunchService.start(context, r.slot, fromForeground = true, date = r.date.toString())
-                        UndoCenter.show("正在重新定位…")
-                    })
+                    if (active && state.locationOff) {
+                        add("开启定位" to { Perms.openLocationSettings(context) })
+                    } else if (active) {
+                        val label = if (r == state.blocked || r == state.waiting) "立即补打" else "重新定位"
+                        add(label to {
+                            PunchService.start(context, r.slot, fromForeground = true, date = r.date.toString())
+                            UndoCenter.show("正在重新定位…")
+                        })
+                    }
                     add("确认城市" to { onReview(r) })
                 }
-                NoticeCard(if (r == blocked) "${r.halfLabel()}后台打卡受限" else "${r.halfLabel()}待确认", detail, true, actions)
+                NoticeCard(title, detail, r != state.waiting, actions)
             }
             if (extra != null) {
                 Text(
@@ -643,14 +672,14 @@ private fun TodayCard(
                     fontSize = 11.sp, color = Td.Faint,
                 )
             }
-            AttemptLine(attempt?.takeUnless { it.result == "review" || it.result == "blocked" }, paused, retry)
+            AttemptLine(attempt?.takeUnless { it.tracksReview }, paused, state)
         }
     }
 }
 
 /** 定位尝试保留原始结果，与上方手动更正后的有效城市区分。 */
 @Composable
-private fun AttemptLine(attempt: Prefs.Attempt?, paused: Boolean, retry: Long?) {
+private fun AttemptLine(attempt: Prefs.Attempt?, paused: Boolean, state: ReviewState) {
     val zone = ZoneId.systemDefault()
     fun hm(ms: Long) = Instant.ofEpochMilli(ms).atZone(zone).toLocalTime().let { "%02d:%02d".format(it.hour, it.minute) }
     // 成功的时刻和城市已在卡片上方显示，失败时保留最近一次尝试。
@@ -676,8 +705,9 @@ private fun AttemptLine(attempt: Prefs.Attempt?, paused: Boolean, retry: Long?) 
     }
     val next = if (paused) {
         "自动打卡已暂停"
-    } else if (retry != null) {
-        "预计 ${hm(retry)} 自动重试"
+    } else if (state.retry != null) {
+        val action = if (state.locationOff) "复查定位服务" else "自动重试"
+        "预计 ${hm(state.retry)} $action"
     } else {
         val n = PunchRules.nextPunchTime(ZonedDateTime.now())
         (if (n.toLocalDate() == LocalDate.now()) "下次打卡   " else "下次打卡   明早 ") + "%02d:%02d".format(n.hour, n.minute)
@@ -698,10 +728,12 @@ private fun PunchCell(
     modifier: Modifier,
     review: PendingPunch?,
     paused: Boolean,
-    blocked: Boolean,
+    state: ReviewState,
     onCorrect: () -> Unit,
 ) {
     val punch = sample?.punch
+    val waiting = review != null && review == state.waiting
+    val blocked = review != null && review == state.blocked
     val time = if (sample?.manual == true || review != null || punch == null) label else Fmt.clock(punch)
     val canEdit = review == null && (sample != null || !stillPossible)
     Column(modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = canEdit, role = Role.Button,
@@ -711,6 +743,7 @@ private fun PunchCell(
             Icon(painterResource(iconRes), null, Modifier.size(26.dp), tint = iconTint)
             Spacer(Modifier.width(10.dp))
             when {
+                waiting -> Text(if (state.locationOff) "待定位" else "待补打", fontSize = 16.sp, color = Td.Muted)
                 blocked -> Text("待补打", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Td.WarmDeep)
                 review != null -> Text(review.cityName ?: if (review.reason == TravelRules.Reason.FLIGHT) "疑似在途" else "待确认",
                     fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Td.WarmDeep)
@@ -725,6 +758,7 @@ private fun PunchCell(
             }
         }
         val marks = when {
+            waiting -> ""
             review != null -> when {
                 paused || !review.inWindow(LocalDateTime.now()) -> "待手动确认"
                 blocked -> "后台受限"

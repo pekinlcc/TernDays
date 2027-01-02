@@ -1,5 +1,6 @@
 package app.terndays.core
 
+import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -17,19 +18,23 @@ object WidgetSummary {
         val eveningTime: String,
         val hint: String?,
         val complete: Boolean,
-        val pending: Boolean,
+        val pending: Boolean, // 需要用户处理，等待自动复查的时段不标为待确认。
     ) {
-        val morningWaiting get() = morning == WAITING
-        val eveningWaiting get() = evening == WAITING
+        val morningWaiting get() = morning in waitingLabels
+        val eveningWaiting get() = evening in waitingLabels
     }
 
     private const val WAITING = "待打卡"
+    private const val LOCATING = "待定位"
+    private const val RECOVERING = "待补打"
+    private val waitingLabels = setOf(WAITING, LOCATING, RECOVERING)
     private val clock = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
     fun today(
         now: ZonedDateTime, punches: List<Punch>, overrides: List<DayOverride>,
         reviews: List<PendingPunch>, paused: Boolean, retryAtMs: Long? = null,
         setup: Boolean = true, settingsHint: String? = null, blockedSlot: Slot? = null,
+        locationOff: Boolean = false, locationSlot: Slot? = null,
     ): Today {
         val date = now.toLocalDate()
         fun sample(slot: Slot) = punches.firstOrNull { it.localDate == date && it.slot == slot }
@@ -41,12 +46,18 @@ object WidgetSummary {
             review.date == date && sample(review.slot) == null &&
                 overrides.none { it.localDate == date && (it.scope == OverrideScope.FULL || it.scope == review.scope) }
         }
-        val blocked = blockedSlot?.takeIf { slot ->
-            setup && !paused && settingsHint == null &&
-                awaiting.any { it.slot == slot && it.inWindow(now.toLocalDateTime()) }
-        }
+        val current = awaiting.firstOrNull { it.inWindow(now.toLocalDateTime()) }
+            ?.takeIf { setup && !paused && settingsHint == null }
+        val retry = if (current != null && retryAtMs != null) {
+            TravelRules.pendingCheck(current, now, retryAtMs)?.let { Instant.ofEpochMilli(it).atZone(now.zone) }
+        } else null
+        val waiting = locationSlot?.takeIf { it == current?.slot && retry != null }
+        val settings = settingsHint ?: "请开启定位服务".takeIf { locationOff && waiting == null }
+        val blocked = blockedSlot?.takeIf { !locationOff && it == current?.slot }
+        val pending = awaiting.any { it.slot != waiting }
         val pendingSlots = PunchRules.pendingSlots(now.hour)
         fun label(slot: Slot, value: DayCounting.HalfSample?): String = when {
+            slot == waiting -> if (locationOff) LOCATING else RECOVERING
             slot == blocked -> "点击补打"
             awaiting.any { it.slot == slot } -> "待确认"
             value != null -> value.cityName
@@ -64,9 +75,10 @@ object WidgetSummary {
         val status = when {
             !setup -> "待设置"
             paused -> "已暂停"
-            settingsHint != null && (!complete || awaiting.isNotEmpty()) -> "需处理"
+            settings != null && (!complete || awaiting.isNotEmpty()) -> "需处理"
             blocked != null -> "后台受限"
-            awaiting.isNotEmpty() -> "待确认"
+            pending -> "待确认"
+            waiting != null -> if (locationOff) "等待定位" else "等待补打"
             complete -> "已打卡"
             firstPoint -> "含首点"
             am != null -> "已记早间"
@@ -74,22 +86,19 @@ object WidgetSummary {
             now.hour >= 12 -> "早间漏记"
             else -> WAITING
         }
-        val retry = retryAtMs?.takeIf { it > now.toInstant().toEpochMilli() }
-            ?.let { java.time.Instant.ofEpochMilli(it).atZone(now.zone) }
         // 宽版只在需要关注时补充提示。正常时只展示早晚两条记录。
         val hint = when {
             !setup -> "请打开应用"
             paused -> "已暂停"
-            settingsHint != null && (!complete || awaiting.isNotEmpty()) -> settingsHint
-            retry != null && awaiting.any { it.inWindow(now.toLocalDateTime()) && it.inWindow(retry.toLocalDateTime()) } ->
-                "${clock.format(retry)} 重试"
+            settings != null && (!complete || awaiting.isNotEmpty()) -> settings
+            retry != null -> clock.format(retry) + if (locationOff) " 复查" else " 重试"
             blocked != null -> null
             awaiting.isNotEmpty() -> "请确认城市"
             else -> null
         }
         return Today(status, label(Slot.MORNING, am), label(Slot.EVENING, pm),
             time(Slot.MORNING, am, "07:00"), time(Slot.EVENING, pm, "17:00"), hint,
-            complete && setup && !paused && awaiting.isEmpty(), awaiting.isNotEmpty())
+            complete && setup && !paused && awaiting.isEmpty(), pending)
     }
 
     /** 宽版标题下的早晚记录作为一组居中。行间距取可用留白的三分之一，最多 16dp。 */

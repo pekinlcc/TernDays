@@ -144,6 +144,72 @@ class TravelRulesTest {
     }
 
     @Test
+    fun locationOffKeepsOriginalCheckUntilRestored() {
+        val alarm = day.atTime(7, 0).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+        val first = requireNotNull(TravelRules.blockedAttempt(day.toString(), Slot.MORNING, null, alarm))
+        val check = alarm.plusMinutes(10)
+        val due = check.toInstant().toEpochMilli()
+        assertEquals(due, TravelRules.pendingCheck(first, alarm.plusMinutes(3), null))
+        assertEquals(due, TravelRules.pendingCheck(first, alarm.plusMinutes(9), due))
+        assertNull(TravelRules.pendingCheck(first, check, due))
+
+        val second = requireNotNull(TravelRules.blockedAttempt(day.toString(), Slot.MORNING, first, check))
+        val fallback = alarm.plusMinutes(40).toInstant().toEpochMilli()
+        val restored = alarm.plusMinutes(38).plusSeconds(14)
+        assertEquals(fallback, TravelRules.pendingCheck(second, restored, null))
+        val earlier = restored.plusSeconds(5).toInstant().toEpochMilli()
+        assertEquals(earlier, TravelRules.earlierRetry(second, restored, fallback, locationRestored = true))
+        val reopened = restored.plusSeconds(1)
+        assertEquals(earlier, TravelRules.pendingCheck(second, reopened, earlier))
+        assertNull(TravelRules.earlierRetry(second, reopened, earlier, locationRestored = true))
+        assertNull(TravelRules.earlierRetry(second, reopened, earlier, locationRestored = false))
+        assertNull(TravelRules.earlierRetry(second, alarm.plusMinutes(40).minusSeconds(4), fallback, locationRestored = true))
+    }
+
+    @Test
+    fun openingWhileLocationOffPreservesFinalRecoveryOpportunity() {
+        val now = day.atTime(10, 40).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+        val exhausted = waiting.copy(slot = Slot.MORNING, attempts = 5, lastAttemptMs = now.toInstant().toEpochMilli())
+        assertNull(TravelRules.pendingCheck(exhausted, now, null))
+        assertTrue(TravelRules.keepWaiting(exhausted, null))
+        assertTrue(TravelRules.canRetry(exhausted))
+        assertTrue(TravelRules.keepWaiting(exhausted.copy(attempts = 2), exhausted.lastAttemptMs + 5000))
+        assertFalse(TravelRules.keepWaiting(exhausted.copy(attempts = 2), null))
+        assertFalse(TravelRules.canRetry(exhausted.copy(attempts = 6)))
+    }
+
+    @Test
+    fun recoveryCannotMoveChecksPastNoonOrMidnight() {
+        for (hour in listOf(11, 23)) {
+            val now = day.atTime(hour, 59, 55).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+            val slot = if (hour == 11) Slot.MORNING else Slot.EVENING
+            val p = requireNotNull(TravelRules.blockedAttempt(day.toString(), slot, null, now))
+            val cutoff = now.plusSeconds(5).toInstant().toEpochMilli()
+            assertNull(TravelRules.pendingCheck(p, now, null))
+            assertNull(TravelRules.pendingCheck(p, now, cutoff))
+            assertNull(TravelRules.earlierRetry(p, now, null, locationRestored = true))
+            assertNull(TravelRules.earlierRetry(p, now.plusDays(1).minusHours(1), null, locationRestored = true))
+        }
+    }
+
+    @Test
+    fun locationAndNetworkShareFinalRecoveryWithoutLosingCandidate() {
+        val now = day.atTime(20, 40).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+        val ms = now.toInstant().toEpochMilli()
+        val prior = waiting.copy(reason = Reason.CACHE, cityName = "广州", cityKey = "CN:广州", attempts = 4)
+        val last = requireNotNull(TravelRules.blockedAttempt(day.toString(), prior.slot, prior, now))
+        assertEquals(prior.copy(attempts = 5, lastAttemptMs = ms), last)
+        assertNull(TravelRules.pendingCheck(last, now, null))
+        val network = TravelRules.earlierRetry(last, now, null, locationRestored = false)
+        assertEquals(ms + 60_000, network)
+        assertEquals(ms + 5_000, TravelRules.earlierRetry(last, now, network, locationRestored = true))
+        val exhausted = requireNotNull(TravelRules.blockedAttempt(day.toString(), last.slot, last, now.plusSeconds(5)))
+        assertNull(TravelRules.pendingCheck(exhausted, now.plusSeconds(6), network))
+        assertNull(TravelRules.earlierRetry(exhausted, now.plusSeconds(6), null, locationRestored = true))
+        assertNull(TravelRules.earlierRetry(exhausted, now.plusSeconds(6), null, locationRestored = false))
+    }
+
+    @Test
     fun blockedTravelRetryKeepsEvidenceAndRequiresNewFix() {
         val now = day.atTime(17, 10).atZone(java.time.ZoneId.of("Asia/Shanghai"))
         val ms = now.toInstant().toEpochMilli()
@@ -155,6 +221,16 @@ class TravelRulesTest {
             assertNull(TravelRules.reviewReason(ground, false, false, result, ms + 16_000, false))
         }
         assertNull(TravelRules.blockedAttempt(day.toString(), Slot.EVENING, waiting.copy(date = day.minusDays(1)), now))
+    }
+
+    @Test
+    fun missedAlarmCanBeIdentifiedWithoutAllowingALatePunch() {
+        val p = waiting.copy(slot = Slot.MORNING)
+        val date = day.toString()
+        assertTrue(TravelRules.matchesRetry(p, date, p.slot, p.lastAttemptMs))
+        assertFalse(TravelRules.acceptsRetry(p, date, p.slot, p.lastAttemptMs, day.atTime(12, 0)))
+        assertFalse(TravelRules.matchesRetry(p, date, p.slot, p.lastAttemptMs - 1))
+        assertFalse(TravelRules.matchesRetry(null, date, p.slot, p.lastAttemptMs))
     }
 
     @Test

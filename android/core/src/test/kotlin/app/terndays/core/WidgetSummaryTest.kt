@@ -190,6 +190,52 @@ class WidgetSummaryTest {
     }
 
     @Test
+    fun `定位开关关闭只在有效复查期间温和提示，恢复后等待补打`() {
+        val start = now.withHour(7)
+        val morning = review.copy(slot = Slot.MORNING, reason = TravelRules.Reason.NO_FIX)
+        fun state(
+            off: Boolean = true, after: Long? = 10, slot: Slot = Slot.MORNING,
+            paused: Boolean = false, missing: String? = null,
+        ) = WidgetSummary.today(start, emptyList(), emptyList(), listOf(morning), paused,
+            after?.let { start.plusMinutes(it).toInstant().toEpochMilli() },
+            settingsHint = missing, locationOff = off, locationSlot = slot)
+
+        val waiting = state()
+        assertEquals("等待定位", waiting.status)
+        assertEquals("待定位", waiting.morning)
+        assertTrue(waiting.morningWaiting)
+        assertFalse(waiting.pending)
+        assertFalse(waiting.complete)
+        assertEquals("07:10 复查", waiting.hint)
+        val restored = state(off = false)
+        assertEquals("等待补打", restored.status)
+        assertEquals("待补打", restored.morning)
+        assertEquals("07:10 重试", restored.hint)
+        assertEquals("已暂停", state(paused = true).hint)
+        assertEquals("请始终允许定位", state(missing = "请始终允许定位").hint)
+
+        for (invalid in listOf(state(after = null), state(after = 0), state(after = 300), state(slot = Slot.EVENING))) {
+            assertEquals("需处理", invalid.status)
+            assertEquals("请开启定位服务", invalid.hint)
+            assertTrue(invalid.pending)
+        }
+    }
+
+    @Test
+    fun `定位复查不得覆盖已补打或手动确认的时段`() {
+        val edit = DayOverride(date, "CN:杭州", "杭州", OverrideScope.EVENING)
+        for (manual in listOf(true, false)) {
+            val state = WidgetSummary.today(now, if (manual) listOf(am) else listOf(am, pm),
+                if (manual) listOf(edit) else emptyList(), listOf(review), false,
+                now.plusMinutes(2).toInstant().toEpochMilli(), locationOff = true, locationSlot = Slot.EVENING)
+            assertEquals("已打卡", state.status)
+            assertEquals(if (manual) "杭州" else "盐城", state.evening)
+            assertFalse(state.pending)
+            assertNull(state.hint)
+        }
+    }
+
+    @Test
     fun `后台受限区分权限缺失和真正的待确认`() {
         fun state(paused: Boolean = false, missing: String? = null, delay: Long? = 10) =
             WidgetSummary.today(now, listOf(am), emptyList(), listOf(review), paused,

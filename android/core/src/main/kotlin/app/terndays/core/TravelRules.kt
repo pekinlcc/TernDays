@@ -43,6 +43,10 @@ object TravelRules {
     // 四轮定时重试用完后，长航班落地仍有一次恢复事件触发的机会。
     fun canRetry(p: PendingPunch) = p.attempts in 1..(retryMinutes.size + 1)
 
+    /** 打开应用不是一次重试。已有复查尚未到期或只剩恢复事件时，保留原有次数。 */
+    fun keepWaiting(p: PendingPunch, pendingMs: Long?): Boolean =
+        pendingMs != null || p.attempts > retryMinutes.size
+
     /** 合格位置才进入短暂择优。晚到的合格点立即交付，不把弱信号当成合格点。 */
     fun settleDelayMs(elapsedMs: Long): Long =
         (EARLY_FINISH_MS - elapsedMs.coerceAtLeast(0)).coerceIn(0, SETTLE_MS)
@@ -59,12 +63,15 @@ object TravelRules {
     }
 
     /** 重试只属于排它的那次尝试。旧版闹钟没有时间戳，仍须匹配日期、时段和未确认记录。 */
+    fun matchesRetry(previous: PendingPunch?, date: String?, slot: Slot?, attemptMs: Long?): Boolean =
+        previous != null && previous.date.toString() == date && previous.slot == slot &&
+            canRetry(previous) && (attemptMs == null || attemptMs == previous.lastAttemptMs)
+
     fun acceptsRetry(
         previous: PendingPunch?, date: String?, slot: Slot?, attemptMs: Long?, now: LocalDateTime,
-    ): Boolean = previous != null && previous.date.toString() == date && previous.slot == slot &&
-        previous.inWindow(now) && canRetry(previous) && (attemptMs == null || attemptMs == previous.lastAttemptMs)
+    ): Boolean = previous?.inWindow(now) == true && matchesRetry(previous, date, slot, attemptMs)
 
-    /** 启动被拒或进程被中断时没有新定位。保留之前的航班证据和候选城市。 */
+    /** 启动被拒、定位关闭或进程中断时没有新定位。保留之前的航班证据和候选城市。 */
     fun blockedAttempt(date: String?, slot: Slot?, previous: PendingPunch?, now: ZonedDateTime): PendingPunch? {
         if (slot == null || date != now.toLocalDate().toString() ||
             slot != PunchRules.slotInWindow(now.toLocalTime())) return null
@@ -124,6 +131,25 @@ object TravelRules {
     fun nextRetry(p: PendingPunch, now: LocalDateTime): LocalDateTime? {
         val delay = retryMinutes.getOrNull(p.attempts - 1) ?: return null
         return PunchRules.retryAt(p.date, p.slot, now, Duration.ofMinutes(delay))
+    }
+
+    /** 打开应用、重启或升级时按原时间恢复复查，不因刷新界面推迟闹钟或消耗次数。 */
+    fun pendingCheck(p: PendingPunch, now: ZonedDateTime, scheduledMs: Long?): Long? {
+        if (!p.inWindow(now.toLocalDateTime()) || !canRetry(p)) return null
+        val started = Instant.ofEpochMilli(p.lastAttemptMs).atZone(now.zone).toLocalDateTime()
+        val due = scheduledMs ?: nextRetry(p, started)?.atZone(now.zone)?.toInstant()?.toEpochMilli() ?: return null
+        return due.takeIf { it > now.toInstant().toEpochMilli() &&
+            p.inWindow(Instant.ofEpochMilli(it).atZone(now.zone).toLocalDateTime()) }
+    }
+
+    /** 定位开关恢复后给系统几秒钟启用定位源。同一轮的多次广播只允许提前已有闹钟。 */
+    fun earlierRetry(p: PendingPunch, now: ZonedDateTime, scheduledMs: Long?, locationRestored: Boolean): Long? {
+        val local = now.toLocalDateTime()
+        if (!p.inWindow(local) || !canRetry(p)) return null
+        val candidate = if (locationRestored) now.plusSeconds(5).takeIf { p.inWindow(it.toLocalDateTime()) }
+            else recoveryTime(p, local, now.toInstant().toEpochMilli())?.atZone(now.zone)
+        val ms = candidate?.toInstant()?.toEpochMilli() ?: return null
+        return ms.takeIf { scheduledMs == null || scheduledMs <= now.toInstant().toEpochMilli() || ms < scheduledMs }
     }
 
     /** 网络恢复可以提前重试或触发最后一次补打，反复切网不会重新计数。 */

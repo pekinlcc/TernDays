@@ -16,7 +16,8 @@ object PunchLog {
         WATCHDOG_LOST("上次打卡未完成"), WATCHDOG_FAILED("未能安排打卡检查"),
         RETRY_FAILED("未能安排重试"), BLOCKED("后台启动受限"), NO_FIX("未取得可靠位置"),
         FLIGHT("疑似在途"), POOR("定位精度不足"), CACHE("位置过旧"),
-        SAVED("打卡成功"), FAILED("打卡失败"), PERMISSION("定位权限或服务不可用"),
+        LOCATION_OFF("系统定位关闭"), LOCATION_RESTORED("系统定位已恢复"),
+        START_FAILED("定位服务启动失败"), SAVED("打卡成功"), FAILED("打卡失败"), PERMISSION("定位权限不足"),
     }
 
     const val LIMIT = 50
@@ -36,7 +37,8 @@ object PunchLog {
                 Slot.EXTRA -> " · 首点"
                 null -> ""
             }
-            val retry = retryAtMs?.let { " · 预计 ${clock.format(Instant.ofEpochMilli(it).atZone(now.zone))} 重试" }.orEmpty()
+            val action = if (event == Event.LOCATION_OFF) "复查" else "重试"
+            val retry = retryAtMs?.let { " · 预计 ${clock.format(Instant.ofEpochMilli(it).atZone(now.zone))} $action" }.orEmpty()
             val line = "${stamp.format(now)}$period\t${event.label}$retry"
             val log = prefs(context)
             val recent = log.getString(KEY, null).orEmpty().lineSequence().filter { it.isNotBlank() }

@@ -107,7 +107,7 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
             val now = ZonedDateTime.now()
             val last = Prefs.lastAttempt(app)
             val morning = PunchRules.slotInWindow(now.toLocalTime()) == Slot.MORNING &&
-                last?.slot == Slot.MORNING.name && (last.result == "blocked" || last.result == "review")
+                last?.slot == Slot.MORNING.name && last.tracksReview
             val boundary = if (morning) now.with(PunchRules.MORNING_WINDOW_END)
                 else now.toLocalDate().plusDays(1).atStartOfDay(now.zone)
             val at = boundary.toInstant().toEpochMilli() + 5_000
@@ -178,16 +178,18 @@ open class TernDaysWidgetProvider : AppWidgetProvider() {
                 now.hour, db.earliestRecordDate(), reviews)
             val attempt = Prefs.lastAttempt(context)
             val active = attempt?.activeReview(reviews, now)
-            val settingsHint = when (Perms.missing(context)) {
-                Perms.Missing.LOCATION_SERVICES -> "请开启定位服务"
+            val missing = Perms.missing(context)
+            val settingsHint = when (missing) {
                 Perms.Missing.LOCATION -> "请允许定位"
                 Perms.Missing.BACKGROUND -> "请始终允许定位"
-                null -> null
+                Perms.Missing.LOCATION_SERVICES, null -> null
             }
             val today = WidgetSummary.today(now, punches, overrides, reviews, Prefs.punchPaused(context),
                 retryAtMs = attempt?.retryAtMs?.takeIf { active != null },
                 setup = Prefs.onboardingDone(context), settingsHint = settingsHint,
-                blockedSlot = active?.slot?.takeIf { attempt.result == "blocked" })
+                blockedSlot = active?.slot?.takeIf { attempt.result == "blocked" },
+                locationOff = missing == Perms.Missing.LOCATION_SERVICES,
+                locationSlot = active?.slot?.takeIf { attempt.result == "location_off" })
             return Snapshot(now.year, WidgetSummary.build(stats), today)
         }
 

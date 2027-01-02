@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.location.LocationManager
 import androidx.core.content.ContextCompat
 import app.terndays.android.punch.PunchReceiver
 import app.terndays.android.punch.PunchScheduler
@@ -27,9 +28,11 @@ class TernDaysApp : Application() {
         super.onCreate()
         fontScale = resources.configuration.fontScale
         createChannels()
-        // 进程存活时可提前感知飞行模式关闭。进程被杀时还有系统网络回调和有限次闹钟。
+        // 广播用于提前补打。进程被回收或系统延迟广播时，仍由已安排的闹钟复查。
         ContextCompat.registerReceiver(
-            this, PunchReceiver(), IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED),
+            this, PunchReceiver(), IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED).apply {
+                addAction(LocationManager.MODE_CHANGED_ACTION)
+            },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         if (Prefs.onboardingDone(this)) {
